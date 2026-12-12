@@ -17,6 +17,7 @@ local listEditArgs = ""
 local hiddenApps = {}
 local dupeLosersCache = nil
 local showHidden = false
+local scanFoldoutOpen = false
 local listActionSize = 24
 
 local pending = {}
@@ -26,9 +27,17 @@ local seen = {}
 -- Fixed-slot grid model
 local gridCols = 4
 local gridRows = 4
+local compactTiles = false
+local tileGapPx = 10
+local repackGridToCols = nil
 local cells = {} -- row-major: index = (r-1)*gridCols + c, value = nil or {kind="app",id,label,size} or {kind="separator",label}
 local selectedCell = 0
 local editingCell = 0
+local openFolderRef = nil
+local expandedFolderRef = nil
+local selectedFolderItem = 0
+local lastClickFolderItem = 0
+local lastClickFolderMs = 0
 local renameText = ""
 local editIconText = ""
 local editArgsText = ""
@@ -45,6 +54,15 @@ local function configuredCols()
   return cols
 end
 
+local function settingBool(key, defaultVal)
+  local ok, v = pcall(function() return noctalia.getConfig(key) end)
+  if ok then
+    if v == true or v == "true" then return true end
+    if v == false or v == "false" then return false end
+  end
+  return defaultVal
+end
+
 local function trim(s)
   if s == nil then return "" end
   return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
@@ -52,7 +70,7 @@ end
 local function lower(s) return string.lower(s or "") end
 
 -- Tile sizes: "small" (1x1, formerly called medium), "wide" (2x1),
--- "large" (2x2). Legacy stored sizes "small" and old "small" both
+-- "large" (2x2). Legacy stored sizes "medium" and old "small" both
 -- normalize to the new "small".
 local function tileSizeOf(size)
   if size == "wide" then return "wide" end
@@ -69,6 +87,18 @@ end
 
 local function isSkipCell(v)
   return type(v) == "table" and (v.kind == "wide_skip" or v.kind == "large_skip")
+end
+
+local function tileDimsFor(size)
+  local s = tileSizeOf(size)
+  if compactTiles then
+    if s == "large" then return 200, 184 end
+    if s == "wide" then return 200, 88 end
+    return 96, 88
+  end
+  if s == "large" then return 250, 230 end
+  if s == "wide" then return 250, 110 end
+  return 120, 110
 end
 local function contains(hay, needle)
   if needle == "" then return true end
@@ -238,6 +268,18 @@ local function normalizeCell(t)
   if kind == "separator" then
     return { kind = "separator", label = tostring(t.label or "Group") }
   end
+  if kind == "folder" then
+    local items = {}
+    if type(t.items) == "table" then
+      for _, ch in ipairs(t.items) do
+        if type(ch) == "table" and (ch.kind == "app" or ch.kind == nil) then
+          local n = normalizeCell(ch)
+          if n then table.insert(items, n) end
+        end
+      end
+    end
+    return { kind = "folder", label = tostring(t.label or "New folder"), size = tileSizeOf(t.size), items = items }
+  end
   if kind ~= "app" then return false end
   if type(t.id) ~= "string" or t.id == "" then return false end
   local size = tileSizeOf(t.size)
@@ -247,7 +289,7 @@ end
 local function saveGrid()
   local path = gridPath()
   if not path then return end
-  local out = { version = 2, cols = gridCols, rows = gridRows, cells = {} }
+  local out = { version = 2, cols = gridCols, rows = gridRows, compact = compactTiles, cells = {} }
   for i = 1, totalCells() do
     local v = cells[i]
     if type(v) == "table" then out.cells[i] = v else out.cells[i] = false end
@@ -257,6 +299,9 @@ local function saveGrid()
 end
 
 local function loadGrid()
+  compactTiles = settingBool("compact_tiles", false)
+  tileGapPx = compactTiles and 8 or 10
+  local initCols = compactTiles and 5 or configuredCols()
   local path = gridPath()
   if path then
     local raw = noctalia.readFile(path)
@@ -268,12 +313,22 @@ local function loadGrid()
         if gridCols < 2 then gridCols = 2 end
         if gridCols > 8 then gridCols = 8 end
         if gridRows < 1 then gridRows = 1 end
-        if gridRows > 20 then gridRows = 20 end
+        if gridRows > 60 then gridRows = 60 end
         cells = {}
         for i = 1, totalCells() do
           cells[i] = normalizeCell(data.cells[i])
         end
         ensureCells()
+        -- Compact mode defines its column count (5); leaving compact
+        -- mode migrates back to 4 only on the toggle itself, so custom
+        -- initial column counts from tile_columns are preserved.
+        local savedCompact = (data.compact == true)
+        local desiredCols = compactTiles and 5 or 4
+        local shouldMigrate = desiredCols ~= gridCols and (compactTiles or savedCompact ~= compactTiles)
+        if shouldMigrate and repackGridToCols then
+          repackGridToCols(desiredCols)
+          pcall(function() saveGrid() end)
+        end
         return
       end
     end
@@ -282,7 +337,7 @@ local function loadGrid()
   local oldPath = noctalia.pluginDataDir()
   if oldPath then oldPath = oldPath .. "/tiles.json" end
   cells = {}
-  gridCols = configuredCols()
+  gridCols = initCols
   gridRows = 4
   ensureCells()
   if oldPath then
@@ -945,7 +1000,7 @@ local function spanFreeFor(index, spanCols, spanRows, ignoreIndex)
   if ignoreIndex then
     igR, igC = cellRowCol(ignoreIndex)
     local ov = cells[ignoreIndex]
-    if type(ov) == "table" and ov.kind == "app" then
+    if type(ov) == "table" and (ov.kind == "app" or ov.kind == "folder") then
       igCols, igRows = tileSpan(ov.size)
     else
       igCols, igRows = 1, 1
@@ -1017,7 +1072,7 @@ local function clearTileCells(index)
     local candidates = { index - 1, index - gridCols, index - gridCols - 1 }
     for _, cand in ipairs(candidates) do
       local o = cells[cand]
-      if type(o) == "table" and o.kind == "app" then
+      if type(o) == "table" and (o.kind == "app" or o.kind == "folder") then
         clearTileCells(cand)
         return
       end
@@ -1025,7 +1080,7 @@ local function clearTileCells(index)
     cells[index] = false
     return
   end
-  if type(v) == "table" and v.kind == "app" then
+  if type(v) == "table" and (v.kind == "app" or v.kind == "folder") then
     local cs, rs = tileSpan(v.size)
     local r, c = cellRowCol(index)
     for dr = 0, rs - 1 do
@@ -1059,12 +1114,76 @@ local function addAppTile(appId)
   render()
 end
 
+-- Pack flat items (app/folder/gap/separator) into rows of the given column
+-- count, reserving cells below large (2-row) tiles. Separator items
+-- always start a fresh row. Returns packed rows + count; packed rows
+-- are arrays indexed by column (item, "R" reserved, or nil).
+local function packItems(flat, cols, reservedFirstRow)
+  local packed = {}
+  local function prow(r)
+    if not packed[r] then packed[r] = {} end
+    return packed[r]
+  end
+  if reservedFirstRow then
+    for c in pairs(reservedFirstRow) do prow(1)[c] = "R" end
+  end
+  local function fitsAt(r, c, cs, rs)
+    if c + cs - 1 > cols then return false end
+    for dr = 0, rs - 1 do
+      for dc = 0, cs - 1 do
+        if prow(r + dr)[c + dc] ~= nil then return false end
+      end
+    end
+    return true
+  end
+  local curR, curC = 1, 1
+  for _, it in ipairs(flat) do
+    if it.kind == "separator" then
+      if curC ~= 1 or (packed[curR] and next(packed[curR]) ~= nil) then
+        curR = curR + 1
+        curC = 1
+      end
+      prow(curR)[1] = it
+      curR = curR + 1
+      curC = 1
+    else
+      while not fitsAt(curR, curC, it.cs, it.rs) do
+        curC = curC + 1
+        if curC > cols then
+          curR = curR + 1
+          curC = 1
+        end
+      end
+      for dr = 0, it.rs - 1 do
+        for dc = 0, it.cs - 1 do
+          prow(curR + dr)[curC + dc] = (dr == 0 and dc == 0) and it or "R"
+        end
+      end
+      curC = curC + it.cs
+      if curC > cols then
+        curR = curR + 1
+        curC = 1
+      end
+    end
+  end
+  local packedCount = #packed
+  while packedCount > 0 do
+    local any = false
+    for _ in pairs(packed[packedCount]) do any = true; break end
+    if any then break end
+    packed[packedCount] = nil
+    packedCount = packedCount - 1
+  end
+  return packed, packedCount
+end
+
+
 local function setSelectedCellSize(size)
   size = tileSizeOf(size)
   local idx = selectedCell
   if idx < 1 or idx > totalCells() then return end
   local v = cells[idx]
-  if type(v) ~= "table" or v.kind ~= "app" then return end
+  if type(v) ~= "table" or (v.kind ~= "app" and v.kind ~= "folder") then return end
   local newCols, newRowsSpan = tileSpan(size)
   local oldCols, oldRowsSpan = tileSpan(v.size)
   if newCols == oldCols and newRowsSpan == oldRowsSpan then
@@ -1105,9 +1224,9 @@ local function setSelectedCellSize(size)
     while c <= gridCols do
       local ci = cellIndex(r, c)
       local cell = orig[ci]
-      if type(cell) == "table" and cell.kind == "app" then
+      if type(cell) == "table" and (cell.kind == "app" or cell.kind == "folder") then
         local cs, rs = tileSpan(cell.size)
-        local item = { kind = "app", ref = cell, cs = cs, rs = rs }
+        local item = { kind = cell.kind, ref = cell, cs = cs, rs = rs }
         table.insert(flat, item)
         if ci == idx then targetItem = item end
         c = c + cs
@@ -1129,67 +1248,18 @@ local function setSelectedCellSize(size)
   targetItem.cs = newCols
   targetItem.rs = newRowsSpan
 
-  local packed = {}
-  local function prow(r)
-    if not packed[r] then packed[r] = {} end
-    return packed[r]
-  end
+  local reserved = nil
   if tRow > 1 then
+    reserved = {}
     for c = 1, gridCols do
       local above = orig[cellIndex(tRow - 1, c)]
-      if type(above) == "table" and above.kind == "app" and tileSizeOf(above.size) == "large" then
-        prow(1)[c] = "R"
-        if c + 1 <= gridCols then prow(1)[c + 1] = "R" end
+      if type(above) == "table" and (above.kind == "app" or above.kind == "folder") and tileSizeOf(above.size) == "large" then
+        reserved[c] = true
+        if c + 1 <= gridCols then reserved[c + 1] = true end
       end
     end
   end
-  local function fitsAt(r, c, cs, rs)
-    if c + cs - 1 > gridCols then return false end
-    for dr = 0, rs - 1 do
-      for dc = 0, cs - 1 do
-        if prow(r + dr)[c + dc] ~= nil then return false end
-      end
-    end
-    return true
-  end
-  local curR, curC = 1, 1
-  for _, it in ipairs(flat) do
-    if it.kind == "separator" then
-      if curC ~= 1 or (packed[curR] and next(packed[curR]) ~= nil) then
-        curR = curR + 1
-        curC = 1
-      end
-      prow(curR)[1] = it
-      curR = curR + 1
-      curC = 1
-    else
-      while not fitsAt(curR, curC, it.cs, it.rs) do
-        curC = curC + 1
-        if curC > gridCols then
-          curR = curR + 1
-          curC = 1
-        end
-      end
-      for dr = 0, it.rs - 1 do
-        for dc = 0, it.cs - 1 do
-          prow(curR + dr)[curC + dc] = (dr == 0 and dc == 0) and it or "R"
-        end
-      end
-      curC = curC + it.cs
-      if curC > gridCols then
-        curR = curR + 1
-        curC = 1
-      end
-    end
-  end
-  local packedCount = #packed
-  while packedCount > 0 do
-    local any = false
-    for _ in pairs(packed[packedCount]) do any = true; break end
-    if any then break end
-    packed[packedCount] = nil
-    packedCount = packedCount - 1
-  end
+  local packed, packedCount = packItems(flat, gridCols, reserved)
 
   local newCells = {}
   for r = 1, tRow - 1 do
@@ -1202,7 +1272,7 @@ local function setSelectedCellSize(size)
     local row = packed[pr]
     for c = 1, gridCols do
       local slot = row[c]
-      if type(slot) == "table" and slot.kind == "app" then
+      if type(slot) == "table" and (slot.kind == "app" or slot.kind == "folder") then
         newCells[cellIndex(r, c)] = slot.ref
         for dr = 0, slot.rs - 1 do
           for dc = 0, slot.cs - 1 do
@@ -1236,12 +1306,103 @@ local function setSelectedCellSize(size)
   render()
 end
 
+
+local function parseGridFlat()
+  local orig = cells
+  local origRows = gridRows
+  local origCols = gridCols
+  local flat = {}
+  for r = 1, origRows do
+    -- Per-row items; trailing gaps are row padding, not intentional
+    -- spacing, so they are dropped before appending to the flat list.
+    local rowFlat = {}
+    local c = 1
+    while c <= origCols do
+      local ci = (r - 1) * origCols + c
+      local cell = orig[ci]
+      if type(cell) == "table" and (cell.kind == "app" or cell.kind == "folder") then
+        local cs, rs = tileSpan(cell.size)
+        table.insert(rowFlat, { kind = cell.kind, ref = cell, cs = cs, rs = rs })
+        c = c + cs
+      elseif type(cell) == "table" and cell.kind == "separator" then
+        table.insert(rowFlat, { kind = "separator", ref = cell, cs = 1, rs = 1 })
+        c = c + 1
+      elseif isSkipCell(cell) then
+        c = c + 1
+      else
+        table.insert(rowFlat, { kind = "gap", cs = 1, rs = 1 })
+        c = c + 1
+      end
+    end
+    while #rowFlat > 0 and rowFlat[#rowFlat].kind == "gap" do table.remove(rowFlat) end
+    for _, it in ipairs(rowFlat) do table.insert(flat, it) end
+  end
+  while #flat > 0 and flat[#flat].kind == "gap" do table.remove(flat) end
+  return flat
+end
+
+local function rebuildGridFromFlat(flat, cols)
+  local packed, packedCount = packItems(flat, cols, nil)
+  local newCells = {}
+  gridCols = cols
+  gridRows = 0
+  for pr = 1, packedCount do
+    gridRows = gridRows + 1
+    local row = packed[pr]
+    for c = 1, cols do
+      local slot = row[c]
+      if type(slot) == "table" and (slot.kind == "app" or slot.kind == "folder") then
+        newCells[cellIndex(gridRows, c)] = slot.ref
+        for dr = 0, slot.rs - 1 do
+          for dc = 0, slot.cs - 1 do
+            if dr ~= 0 or dc ~= 0 then
+              newCells[cellIndex(gridRows + dr, c + dc)] = { kind = (slot.rs == 2 and "large_skip" or "wide_skip") }
+            end
+          end
+        end
+      elseif type(slot) == "table" and slot.kind == "separator" then
+        newCells[cellIndex(gridRows, c)] = slot.ref
+      end
+    end
+  end
+  cells = newCells
+  ensureCells()
+end
+
+repackGridToCols = function(newCols)
+  if newCols == gridCols then return end
+  local flat = parseGridFlat()
+  rebuildGridFromFlat(flat, newCols)
+end
+
+local function unpackFolder(idx)
+  local folder = cells[idx]
+  if type(folder) ~= "table" or folder.kind ~= "folder" then return 0 end
+  local flat = parseGridFlat()
+  local out = {}
+  local count = 0
+  for _, it in ipairs(flat) do
+    if it.ref == folder then
+      for _, ch in ipairs(folder.items or {}) do
+        local cs, rs = tileSpan(ch.size)
+        table.insert(out, { kind = "app", ref = ch, cs = cs, rs = rs })
+        count = count + 1
+      end
+    else
+      table.insert(out, it)
+    end
+  end
+  rebuildGridFromFlat(out, gridCols)
+  return count
+end
+
+
 local function renameSelectedCell()
   local idx = selectedCell
   if idx < 1 or idx > totalCells() then return end
   local v = cells[idx]
   if type(v) ~= "table" then return end
-  if v.kind == "app" then v.label = trim(renameText)
+  if v.kind == "app" or v.kind == "folder" then v.label = trim(renameText)
   elseif v.kind == "separator" then v.label = trim(renameText) end
   pcall(function() saveGrid() end)
   render()
@@ -1276,9 +1437,33 @@ end
 local function removeSelectedCell()
   local idx = selectedCell
   if idx < 1 or idx > totalCells() then return end
-  clearTileCells(idx)
+  local v = cells[idx]
+  if type(v) == "table" and v.kind == "folder" then
+    local count = unpackFolder(idx)
+    selectedCell = 0
+    pcall(function() noctalia.notify("Metro", "Folder unpacked (" .. tostring(count) .. " tiles moved to grid)") end)
+  else
+    clearTileCells(idx)
+  end
   editingCell = 0
   pcall(function() saveGrid() end)
+  render()
+end
+
+local function addFolder()
+  local idx = findFirstFreeSlot("small")
+  if not idx then
+    gridRows = gridRows + 1
+    ensureCells()
+    idx = findFirstFreeSlot("small")
+  end
+  if idx then
+    cells[idx] = { kind = "folder", label = "New folder", size = "small", items = {} }
+    selectedCell = idx
+    editingCell = idx
+    renameText = "New folder"
+    pcall(function() saveGrid() end)
+  end
   render()
 end
 
@@ -1306,11 +1491,110 @@ local function writeTileSkips(originIndex, size)
   end
 end
 
+-- Section bounds for a separator at sepIndex: rows after its row, up
+-- to (not including) the next separator row or the grid end.
+local function sectionBoundsForSeparator(sepIndex)
+  local sepRow = cellRowCol(sepIndex)
+  local startRow = sepRow + 1
+  local endRow = gridRows + 1
+  for r = startRow, gridRows do
+    local hasSep = false
+    for c = 1, gridCols do
+      local cell = cells[cellIndex(r, c)]
+      if type(cell) == "table" and cell.kind == "separator" then hasSep = true; break end
+    end
+    if hasSep then endRow = r; break end
+  end
+  return startRow, endRow
+end
+
+local function findSlotInSection(startRow, endRow, spanCols, spanRows, ignoreIndex)
+  for r = startRow, endRow - spanRows do
+    for c = 1, gridCols - spanCols + 1 do
+      local idx = cellIndex(r, c)
+      if spanFreeFor(idx, spanCols, spanRows, ignoreIndex) then return idx end
+    end
+  end
+  return nil
+end
+
+local function insertRowsAt(row, count)
+  if count <= 0 then return end
+  local origRows = gridRows
+  gridRows = gridRows + count
+  ensureCells()
+  for r = origRows, row, -1 do
+    for c = 1, gridCols do
+      cells[cellIndex(r + count, c)] = cells[cellIndex(r, c)]
+    end
+  end
+  for r = row, row + count - 1 do
+    for c = 1, gridCols do
+      cells[cellIndex(r, c)] = false
+    end
+  end
+end
+
 function onTileDrop(payload, value, dragType)
   if type(payload) ~= "string" or payload == "" then return end
   local to = tonumber(tostring(value or ""))
   if not to or to < 1 or to > totalCells() then return end
   local dt = tostring(dragType or "")
+
+  -- Dragging a folder item (from the inline expansion or folder view)
+  -- onto the main grid moves it out of its folder.
+  local fpDrag = string.match(tostring(payload or ""), "^fitem:(%d+)$")
+  if fpDrag then
+    local srcFolder = expandedFolderRef or openFolderRef
+    if not srcFolder then return end
+    local items = srcFolder.items or {}
+    local item = items[tonumber(fpDrag)]
+    if not item then return end
+    local destCell = cells[to]
+    if destCell == srcFolder then return end
+    if type(destCell) == "table" and destCell.kind == "folder" then
+      table.remove(items, tonumber(fpDrag))
+      local dItems = destCell.items
+      if type(dItems) ~= "table" then dItems = {}; destCell.items = dItems end
+      table.insert(dItems, item)
+      selectedCell = to
+      editingCell = 0
+      pcall(function() saveGrid() end)
+      render()
+      return
+    end
+    local sz = tileSizeOf(item.size)
+    local cs, rs = tileSpan(sz)
+    if canPlaceAppAt(to, sz) and spanFreeFor(to, cs, rs, nil) then
+      table.remove(items, tonumber(fpDrag))
+      cells[to] = item
+      writeTileSkips(to, sz)
+      selectedCell = to
+      editingCell = 0
+      pcall(function() saveGrid() end)
+      render()
+      return
+    end
+    -- Dropping the item on an occupied same-size app tile swaps it into
+    -- the folder at the item's position (like folder<->app tile swaps).
+    if type(destCell) == "table" and destCell.kind == "app" then
+      local dcs, drs = tileSpan(destCell.size)
+      if dcs == cs and drs == rs and canPlaceAppAt(to, sz) then
+        clearTileCells(to)
+        items[tonumber(fpDrag)] = destCell
+        cells[to] = item
+        writeTileSkips(to, sz)
+        selectedCell = to
+        editingCell = 0
+        pcall(function() saveGrid() end)
+        render()
+        return
+      end
+    end
+    pcall(function() noctalia.notify("Metro", "No room to move this tile there") end)
+    render()
+    return
+  end
 
   if dt == "tile" or string.match(payload, "^tile:") then
     local from = tonumber(string.match(payload, "^tile:(%d+)$")) or tonumber(string.match(payload, "^(%d+)$"))
@@ -1318,9 +1602,48 @@ function onTileDrop(payload, value, dragType)
     if from == to then return end
     local src = cells[from]
     if type(src) ~= "table" or isSkipCell(src) then return end
-    local size = tileSizeOf((src.kind == "app" and src.size) or "small")
+    local size = tileSizeOf(((src.kind == "app" or src.kind == "folder") and src.size) or "small")
     local spanCols, spanRows = tileSpan(size)
     if src.kind == "separator" then spanCols, spanRows = 1, 1 end
+    -- Dropping onto a folder files the tile inside it.
+    local destFolderCell = cells[to]
+    if type(destFolderCell) == "table" and destFolderCell.kind == "folder" then
+      if src.kind ~= "app" then
+        pcall(function() noctalia.notify("Metro", src.kind == "folder" and "Folders can't contain folders" or "No room to move this tile there") end)
+        render()
+        return
+      end
+      local items = destFolderCell.items
+      if type(items) ~= "table" then items = {}; destFolderCell.items = items end
+      src.size = size
+      clearTileCells(from)
+      table.insert(items, src)
+      selectedCell = to
+      editingCell = 0
+      pcall(function() saveGrid() end)
+      render()
+      return
+    end
+    -- Dropping onto a separator places the tile in that separator's
+    -- section (first free slot, or a new row appended at its end).
+    local destCell = cells[to]
+    if src.kind == "app" and type(destCell) == "table" and destCell.kind == "separator" then
+      local startRow, endRow = sectionBoundsForSeparator(to)
+      local slot = findSlotInSection(startRow, endRow, spanCols, spanRows, from)
+      if not slot then
+        insertRowsAt(endRow, spanRows)
+        slot = cellIndex(endRow, 1)
+      end
+      src.size = size
+      clearTileCells(from)
+      cells[slot] = src
+      writeTileSkips(slot, size)
+      selectedCell = slot
+      editingCell = 0
+      pcall(function() saveGrid() end)
+      render()
+      return
+    end
     -- Validate the full destination rectangle before touching the grid
     -- so a move can never discard another tile (including a wide or
     -- large tile's covered slots). Dropping onto another tile of the
@@ -1328,7 +1651,10 @@ function onTileDrop(payload, value, dragType)
     if not canPlaceAppAt(to, size) or not spanFreeFor(to, spanCols, spanRows, from) then
       local swapped = false
       local other = cells[to]
-      if src.kind == "app" and type(other) == "table" and other.kind == "app" then
+      -- Same-size tiles swap places (app<->app, and folder->app; dropping
+      -- an app onto a folder still files it inside, handled above).
+      if (src.kind == "app" or src.kind == "folder") and type(other) == "table"
+        and (other.kind == "app" or other.kind == "folder") then
         local oCols, oRows = tileSpan(other.size)
         local fromR, fromC = cellRowCol(from)
         local toR, toC = cellRowCol(to)
@@ -1352,8 +1678,9 @@ function onTileDrop(payload, value, dragType)
       end
     else
       clearTileCells(from)
-      if src.kind == "separator" then
+      if src.kind == "separator" or src.kind == "folder" then
         cells[to] = src
+        writeTileSkips(to, size)
       else
         cells[to] = { kind="app", id=src.id, label=src.label or "", size=size, icon=src.icon or "", args=src.args or "" }
         writeTileSkips(to, size)
@@ -1366,7 +1693,35 @@ function onTileDrop(payload, value, dragType)
     return
   end
 
-  -- app from list
+  -- app from list: dropping onto a separator places the app in that
+  -- separator's section (first free slot, or a new row at its end).
+  do
+    local destCell = cells[to]
+    if type(destCell) == "table" and destCell.kind == "folder" then
+      local items = destCell.items
+      if type(items) ~= "table" then items = {}; destCell.items = items end
+      table.insert(items, { kind = "app", id = payload, label = "", size = "small", icon = coverIconFor(payload) })
+      selectedCell = to
+      editingCell = 0
+      pcall(function() saveGrid() end)
+      render()
+      return
+    end
+    if type(destCell) == "table" and destCell.kind == "separator" then
+      local startRow, endRow = sectionBoundsForSeparator(to)
+      local slot = findSlotInSection(startRow, endRow, 1, 1, nil)
+      if not slot then
+        insertRowsAt(endRow, 1)
+        slot = cellIndex(endRow, 1)
+      end
+      cells[slot] = { kind="app", id=payload, label="", size="small", icon=coverIconFor(payload) }
+      selectedCell = slot
+      editingCell = 0
+      pcall(function() saveGrid() end)
+      render()
+      return
+    end
+  end
   local size = "small"
   if not canPlaceAppAt(to, size) then
     local free = findFirstFreeSlot(size)
@@ -1546,6 +1901,16 @@ local function makeDotsButton(index, cell, translateX, translateY)
   return ui.button(props)
 end
 
+local function openFolderAt(idx)
+  local v = cells[idx]
+  if type(v) == "table" and v.kind == "folder" then
+    openFolderRef = v
+    selectedFolderItem = 0
+    lastClickFolderItem = 0
+    render()
+  end
+end
+
 local function makeCell(index)
   local v = cells[index]
   if isSkipCell(v) then
@@ -1565,14 +1930,82 @@ local function makeCell(index)
       }),
       makeDotsButton(index, v),
     })
-    return ui.dropZone({ accepts = {"app","tile"}, value = tostring(index), onDrop = "onTileDrop", direction = "row", flexGrow = 1 }, { sepRow })
+    return ui.dropZone({ accepts = {"app","tile","folderitem"}, value = tostring(index), onDrop = "onTileDrop", direction = "row", flexGrow = 1 }, { sepRow })
+  end
+
+  if type(v) == "table" and v.kind == "folder" then
+    local sz = tileSizeOf(v.size)
+    local w, h = tileDimsFor(sz)
+    local glyphPx = compactTiles and ((sz == "large") and 20 or 16) or ((sz == "large") and 40 or 30)
+    local count = #(v.items or {})
+    local fname = (v.label ~= nil and v.label ~= "" and v.label or "New folder")
+    local props = {
+      key = "folder-" .. tostring(index),
+      width = w, height = h, radius = 10,
+      fill = isSel and "primary/0.18" or "surface_container/0.55",
+      border = isSel and "primary/0.8" or "outline_variant/0.35",
+      borderWidth = 1,
+    }
+    -- Preview the first contained apps as mini icons on the folder tile.
+    local previewNode = ui.glyph({ name = "folder", size = glyphPx, color = "primary" })
+    if count > 0 then
+      local miniPx = compactTiles and ((sz == "large") and 28 or (sz == "wide" and 20 or 14)) or ((sz == "large") and 48 or (sz == "wide" and 32 or 28))
+      local perRow = (sz == "wide") and 4 or 2
+      local maxShow = (sz == "wide") and 4 or 4
+      local previewRows = {}
+      local rowItems = {}
+      for i, it in ipairs(v.items or {}) do
+        if i > maxShow then break end
+        local miniPath = nil
+        if it.icon and it.icon ~= "" then
+          local okFile, exists = pcall(function() return noctalia.fileExists(it.icon) end)
+          if okFile and exists then miniPath = it.icon end
+        end
+        if not miniPath or miniPath == "" then miniPath = coverIconFor(it.id) end
+        if not miniPath or miniPath == "" then miniPath = iconFor(it.id, 32) end
+        if miniPath and miniPath ~= "" then
+          table.insert(rowItems, ui.image({ path = miniPath, width = miniPx, height = miniPx, radius = 4, fit = "contain" }))
+        else
+          table.insert(rowItems, ui.glyph({ name = "app-window", size = miniPx, color = "primary" }))
+        end
+        if #rowItems == perRow then
+          table.insert(previewRows, ui.row({ gap = 4, align = "center", justify = "center" }, rowItems))
+          rowItems = {}
+        end
+      end
+      if #rowItems > 0 then table.insert(previewRows, ui.row({ gap = 4, align = "center", justify = "center" }, rowItems)) end
+      if #previewRows > 0 then previewNode = ui.column({ gap = 4, align = "center", justify = "center" }, previewRows) end
+    end
+    local tileContent = ui.column({ gap = compactTiles and 4 or 8, align = "center", justify = "center", flexGrow = 1, height = h, padding = compactTiles and 5 or 10 }, {
+      previewNode,
+      ui.label({ text = fname .. (count > 0 and (" (" .. tostring(count) .. ")") or ""), fontSize = compactTiles and 10 or 11, maxLines = 2, textAlign = "center", maxWidth = w - (compactTiles and 12 or 16) }),
+    })
+    local tile = ui.column(props, {
+      ui.dragSource({ dragType = "tile", payload = "tile:" .. tostring(index), flexGrow = 1, tooltip = fname .. " (" .. count .. (count == 1 and " item" or " items") .. ", click to select, double-click to expand)", onClick = function()
+        local now = 0
+        pcall(function() now = noctalia.nowMs() or 0 end)
+        local isDouble = (selectedCell == index and lastClickCell == index and now > 0 and (now - lastClickMs) <= 450)
+        lastClickCell = index
+        lastClickMs = now
+        if isDouble then
+          if expandedFolderRef == v then expandedFolderRef = nil else expandedFolderRef = v end
+          render()
+          return
+        end
+        selectedCell = index
+        editingCell = 0
+        render()
+      end }, { tileContent }),
+      ui.row({ height = 0, justify = "end" }, {
+        makeDotsButton(index, v, -6, -6),
+      }),
+    })
+    return ui.dropZone({ accepts = {"app", "tile", "folderitem"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, { tile })
   end
 
   if type(v) == "table" and v.kind == "app" then
     local sz = tileSizeOf(v.size)
-    local w, h = 120, 110
-    if sz == "wide" then w = 250 end
-    if sz == "large" then w = 250; h = 230 end
+    local w, h = tileDimsFor(sz)
     local name = displayNameForCell(v)
     local iconPath = nil
     if v.icon and v.icon ~= "" then
@@ -1580,11 +2013,13 @@ local function makeCell(index)
       if okFile and exists then iconPath = v.icon end
     end
     if not iconPath then iconPath = iconFor(v.id, 64) end
+    local iconPx = compactTiles and ((sz == "large") and 45 or 32) or ((sz == "large") and 56 or 40)
+    local glyphPx = compactTiles and ((sz == "large") and 32 or 24) or ((sz == "large") and 40 or 30)
     local iconNode
     if iconPath then
-      iconNode = ui.image({ path = iconPath, width = (sz == "large" and 56 or 40), height = (sz == "large" and 56 or 40), radius = 8, fit = "contain" })
+      iconNode = ui.image({ path = iconPath, width = iconPx, height = iconPx, radius = 8, fit = "contain" })
     else
-      iconNode = ui.glyph({ name = "app-window", size = (sz == "large" and 40 or 30), color = "primary" })
+      iconNode = ui.glyph({ name = "app-window", size = glyphPx, color = "primary" })
     end
     local actionSize = listActionSize or 24
     local props = {
@@ -1594,9 +2029,9 @@ local function makeCell(index)
       border = isSel and "primary/0.8" or "outline_variant/0.35",
       borderWidth = 1,
     }
-    local tileContent = ui.column({ gap = 8, align = "center", justify = "center", flexGrow = 1, height = h, padding = 10 }, {
+    local tileContent = ui.column({ gap = compactTiles and 6 or 8, align = "center", justify = "center", flexGrow = 1, height = h, padding = compactTiles and 8 or 10 }, {
       iconNode,
-      ui.label({ text = name, fontSize = 11, maxLines = 2, textAlign = "center", maxWidth = w - 16 }),
+      ui.label({ text = name, fontSize = compactTiles and 10 or 11, maxLines = 2, textAlign = "center", maxWidth = w - (compactTiles and 12 or 16) }),
     })
     -- The menu button floats over the tile's bottom-right corner: it sits
     -- in a zero-height overlay row after the (full-size) content, and
@@ -1621,20 +2056,144 @@ local function makeCell(index)
         makeDotsButton(index, v, -6, -6),
       }),
     })
-    return ui.dropZone({ accepts = {"app","tile"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, { tile })
+    return ui.dropZone({ accepts = {"app","tile","folderitem"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, { tile })
   end
 
   -- empty slot
   local showSlot = arrangeMode
+  local slotW, slotH = tileDimsFor("small")
   local box = ui.box({
-    width = 120, height = 110, radius = 10,
+    width = slotW, height = slotH, radius = 10,
     fill = showSlot and "surface_container/0.12" or "surface_container/0.01",
     border = showSlot and "outline_variant/0.15" or "outline_variant/0.01",
     borderWidth = 1,
   })
-  return ui.dropZone({ accepts = {"app","tile"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, {
+  return ui.dropZone({ accepts = {"app","tile","folderitem"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, {
     ui.dragSource({ dragType = "tile", payload = "tile:" .. tostring(index), onClick = function() selectedCell = index; editingCell = 0; render() end }, { box })
   })
+end
+
+local function makeFolderItemNode(item, pos)
+  local sz = tileSizeOf(item.size)
+  local w, h = tileDimsFor(sz)
+  local name = (item.label ~= nil and item.label ~= "" and item.label) or (appById(item.id) and appById(item.id).name or item.id)
+  local iconPath = nil
+  if item.icon and item.icon ~= "" then
+    local okFile, exists = pcall(function() return noctalia.fileExists(item.icon) end)
+    if okFile and exists then iconPath = item.icon end
+  end
+  if not iconPath then iconPath = iconFor(item.id, 64) end
+  local iconPx = compactTiles and ((sz == "large") and 28 or 20) or ((sz == "large") and 56 or 40)
+  local glyphPx = compactTiles and ((sz == "large") and 20 or 16) or ((sz == "large") and 40 or 30)
+  local iconNode
+  if iconPath then
+    iconNode = ui.image({ path = iconPath, width = iconPx, height = iconPx, radius = 8, fit = "contain" })
+  else
+    iconNode = ui.glyph({ name = "app-window", size = glyphPx, color = "primary" })
+  end
+  local isSel = (pos == selectedFolderItem)
+  local tileContent = ui.column({
+    gap = compactTiles and 4 or 8, align = "center", justify = "center", height = h, padding = compactTiles and 5 or 10,
+    width = w, radius = 10,
+    fill = isSel and "primary/0.18" or "surface_container/0.55",
+    border = isSel and "primary/0.8" or "outline_variant/0.35",
+    borderWidth = 1,
+  }, {
+    iconNode,
+    ui.label({ text = name, fontSize = compactTiles and 10 or 11, maxLines = 2, textAlign = "center", maxWidth = w - (compactTiles and 12 or 16) }),
+  })
+  return ui.dropZone({ accepts = {"app", "folderitem"}, value = tostring(pos), onDrop = "onFolderItemDrop", direction = "column" }, {
+    ui.dragSource({ dragType = "folderitem", payload = "fitem:" .. tostring(pos), tooltip = name .. " (click to select, double-click to launch)", onClick = function()
+      local now = 0
+      pcall(function() now = noctalia.nowMs() or 0 end)
+      local isDouble = (selectedFolderItem == pos and lastClickFolderItem == pos and now > 0 and (now - lastClickFolderMs) <= 450)
+      lastClickFolderItem = pos
+      lastClickFolderMs = now
+      if isDouble then
+        launchApp({ id = item.id, name = name }, item.args or "")
+        return
+      end
+      selectedFolderItem = pos
+      render()
+    end }, { tileContent })
+  })
+end
+
+local function makeFolderEmptySlot(insertPos)
+  local w, h = tileDimsFor("small")
+  local box = ui.box({ width = w, height = h, radius = 10, fill = "surface_container/0.01", border = "outline_variant/0.01", borderWidth = 1 })
+  return ui.dropZone({ accepts = {"app", "folderitem"}, value = tostring(insertPos), onDrop = "onFolderItemDrop", direction = "column" }, { box })
+end
+
+function onFolderItemDrop(payload, value, dragType)
+  local srcFolder = openFolderRef or expandedFolderRef
+  if not srcFolder then return end
+  local items = srcFolder.items
+  if type(items) ~= "table" then items = {}; srcFolder.items = items end
+  local fp = string.match(tostring(payload or ""), "^fitem:(%d+)$")
+  if value == "back" then
+    if fp then
+      local fromPos = tonumber(fp)
+      local item = items[fromPos]
+      if not item then return end
+      table.remove(items, fromPos)
+      local slot = findFirstFreeSlot(item.size)
+      if not slot then
+        local _, rs = tileSpan(item.size)
+        gridRows = gridRows + rs
+        ensureCells()
+        slot = findFirstFreeSlot(item.size)
+      end
+      if slot then
+        cells[slot] = item
+        writeTileSkips(slot, item.size)
+        selectedCell = slot
+      end
+      if #items == 0 then openFolderRef = nil end
+      selectedFolderItem = 0
+      pcall(function() saveGrid() end)
+      render()
+      return
+    end
+    if type(payload) == "string" and payload ~= "" then
+      local slot = findFirstFreeSlot("small")
+      if not slot then
+        gridRows = gridRows + 1
+        ensureCells()
+        slot = findFirstFreeSlot("small")
+      end
+      if slot then
+        cells[slot] = { kind = "app", id = payload, label = "", size = "small", icon = coverIconFor(payload) }
+        selectedCell = slot
+      end
+      pcall(function() saveGrid() end)
+      render()
+    end
+    return
+  end
+  local toPos = tonumber(tostring(value or ""))
+  if not toPos then return end
+  if fp then
+    local fromPos = tonumber(fp)
+    local item = items[fromPos]
+    if not item or fromPos == toPos then return end
+    table.remove(items, fromPos)
+    if toPos < 1 then toPos = 1 end
+    if toPos > #items + 1 then toPos = #items + 1 end
+    table.insert(items, toPos, item)
+    selectedFolderItem = toPos
+    pcall(function() saveGrid() end)
+    render()
+    return
+  end
+  if type(payload) == "string" and payload ~= "" then
+    if toPos < 1 then toPos = 1 end
+    if toPos > #items + 1 then toPos = #items + 1 end
+    table.insert(items, toPos, { kind = "app", id = payload, label = "", size = "small", icon = coverIconFor(payload) })
+    selectedFolderItem = toPos
+    pcall(function() saveGrid() end)
+    render()
+  end
 end
 
 function render()
@@ -1693,18 +2252,67 @@ function render()
 
   local left = ui.column({ gap = 10, flexGrow = 1, minWidth = 340, padding = 14 }, leftChildren)
 
-  -- grid
+  -- grid (or the inside of an open folder)
+  local folderMode = nil
+  if openFolderRef then
+    for i = 1, totalCells() do
+      if cells[i] == openFolderRef then folderMode = openFolderRef; break end
+    end
+    if not folderMode then openFolderRef = nil end
+  end
   local gridChildren = {}
+  if folderMode then
+    local flat = {}
+    for _, it in ipairs(folderMode.items or {}) do
+      local cs, rs = tileSpan(it.size)
+      table.insert(flat, { kind = "app", ref = it, cs = cs, rs = rs })
+    end
+    local packed, packedCount = packItems(flat, gridCols, nil)
+    local posByRef = {}
+    for i, it in ipairs(folderMode.items or {}) do posByRef[it] = i end
+    for pr = 1, packedCount do
+      local rowChildren = {}
+      local row = packed[pr]
+      for c = 1, gridCols do
+        local slot = row[c]
+        if type(slot) == "table" and slot.kind == "app" then
+          table.insert(rowChildren, makeFolderItemNode(slot.ref, posByRef[slot.ref]))
+        elseif slot == nil then
+          table.insert(rowChildren, makeFolderEmptySlot(#(folderMode.items or {}) + 1))
+        end
+      end
+      if #rowChildren > 0 then
+        table.insert(gridChildren, ui.row({ gap = tileGapPx, align = "start" }, rowChildren))
+      end
+    end
+    if packedCount == 0 then
+      local rowChildren = {}
+      for c = 1, gridCols do table.insert(rowChildren, makeFolderEmptySlot(1)) end
+      table.insert(gridChildren, ui.row({ gap = tileGapPx, align = "start" }, rowChildren))
+    end
+  else
   local rowChildren = {}
   local consumedBelow = {}
+  local usedCols = 0
+  local insertAfterRow = {}
+  local expandedInRow = false
   local function flushGridRow()
     if #rowChildren > 0 then
-      table.insert(gridChildren, ui.row({ gap = 10, align = "start" }, rowChildren))
+      table.insert(gridChildren, ui.row({ gap = tileGapPx, align = "start" }, rowChildren))
       rowChildren = {}
     end
+    usedCols = 0
+  end
+  local function emitInsertRows()
+    for _, chunk in ipairs(insertAfterRow) do
+      table.insert(gridChildren, ui.row({ gap = tileGapPx, align = "start" }, chunk))
+    end
+    insertAfterRow = {}
   end
   local r = 1
   while r <= gridRows do
+    insertAfterRow = {}
+    expandedInRow = false
     local c = 1
     while c <= gridCols do
       local idx = cellIndex(r, c)
@@ -1714,12 +2322,18 @@ function render()
         local v = cells[idx]
         if type(v) == "table" and v.kind == "separator" then
           flushGridRow()
+          emitInsertRows()
           table.insert(gridChildren, makeCell(idx))
           c = gridCols + 1
-        elseif type(v) == "table" and v.kind == "app" and tileSizeOf(v.size) == "large" then
+        elseif type(v) == "table" and (v.kind == "app" or v.kind == "folder") and tileSizeOf(v.size) == "large" then
           -- Band: the large tile plus a stacked column for each column
           -- to its right, combining both rows it spans into one visual
           -- row (flex rows cannot overlap two physical rows otherwise).
+          if expandedInRow then
+            flushGridRow()
+            emitInsertRows()
+            expandedInRow = false
+          end
           table.insert(rowChildren, makeCell(idx))
           if r + 1 <= gridRows then
             consumedBelow[cellIndex(r + 1, c)] = true
@@ -1736,40 +2350,104 @@ function render()
               consumedBelow[cellIndex(r + 1, cc)] = true
             end
             if #stack > 0 then
-              table.insert(rowChildren, ui.column({ gap = 10 }, stack))
+              table.insert(rowChildren, ui.column({ gap = tileGapPx }, stack))
             end
           end
+          if type(v) == "table" and v.kind == "folder" and expandedFolderRef == v then
+            -- Expanded large folder: contents flow on rows after the band.
+            expandedInRow = true
+            local chunkRow = nil
+            local chunkUsed = 0
+            for pos, it in ipairs(v.items or {}) do
+              local node = makeFolderItemNode(it, pos)
+              local ncs = tileSpan(it.size)
+              if not chunkRow then chunkRow = {}; chunkUsed = 0 end
+              if chunkUsed + ncs > gridCols then
+                table.insert(insertAfterRow, chunkRow)
+                chunkRow = {}
+                chunkUsed = 0
+              end
+              table.insert(chunkRow, node)
+              chunkUsed = chunkUsed + ncs
+            end
+            if chunkRow and #chunkRow > 0 then table.insert(insertAfterRow, chunkRow) end
+          end
+          usedCols = gridCols
           c = gridCols + 1
         else
+          local cellSpan = 1
+          if type(v) == "table" and (v.kind == "app" or v.kind == "folder") and tileSizeOf(v.size) ~= "small" then
+            cellSpan = 2
+          end
+          -- Once a folder in this row has expanded, the row flows: empty
+          -- slots after it no longer take a visual column (their invisible
+          -- placeholder would push following tiles down/right), and pending
+          -- overflow item rows are emitted before the tiles that follow.
+          local emptyAfterExpanded = expandedInRow and (type(v) ~= "table" or isSkipCell(v))
+          if not emptyAfterExpanded then
+          if usedCols + cellSpan > gridCols and #rowChildren > 0 then
+            flushGridRow()
+            emitInsertRows()
+          end
           local cell = makeCell(idx)
           if cell then table.insert(rowChildren, cell) end
-          if type(v) == "table" and v.kind == "app" and tileSizeOf(v.size) ~= "small" then
-            c = c + 2
-          else
-            c = c + 1
+          usedCols = usedCols + cellSpan
+          if type(v) == "table" and v.kind == "folder" and expandedFolderRef == v then
+            expandedInRow = true
+            -- Expanded contents flow-wrap: fill the rest of this row,
+            -- then continue on following visual rows (pushing the
+            -- tiles below down) instead of overflowing off-screen.
+            local chunkRow = nil
+            local chunkUsed = 0
+            for pos, it in ipairs(v.items or {}) do
+              local node = makeFolderItemNode(it, pos)
+              local ncs = tileSpan(it.size)
+              if usedCols + ncs <= gridCols then
+                table.insert(rowChildren, node)
+                usedCols = usedCols + ncs
+              else
+                if not chunkRow then chunkRow = {}; chunkUsed = 0 end
+                if chunkUsed + ncs > gridCols then
+                  table.insert(insertAfterRow, chunkRow)
+                  chunkRow = {}
+                  chunkUsed = 0
+                end
+                table.insert(chunkRow, node)
+                chunkUsed = chunkUsed + ncs
+              end
+            end
+            if chunkRow and #chunkRow > 0 then table.insert(insertAfterRow, chunkRow) end
           end
+          end
+          c = c + cellSpan
         end
       end
     end
     flushGridRow()
+    emitInsertRows()
     r = r + 1
+  end
   end
 
   local editRow1 = {
     ui.label({ text = arrangeMode and "Arrange mode" or "Tiles", fontSize = 12, color = "on_surface/0.7", flexGrow = 1 }),
     ui.button({ text = "+ Sep row", variant = "ghost", onClick = function() addSeparatorRow() end }),
+    ui.button({ text = "+ Folder", variant = "ghost", onClick = function() addFolder() end }),
   }
   table.insert(editRow1, ui.button({ text = (arrangeMode and "Done" or "Arrange"), variant = arrangeMode and "primary" or "ghost", onClick = function() arrangeMode = not arrangeMode; render() end }))
   local editRow2 = nil
   local editRow3 = nil
   if editingCell >= 1 and editingCell == selectedCell and editingCell <= totalCells() then
     local v = cells[editingCell]
-    if type(v) == "table" and (v.kind == "app" or v.kind == "separator") then
+    if type(v) == "table" and (v.kind == "app" or v.kind == "separator" or v.kind == "folder") then
       editRow2 = {
         ui.input({ key = "rename-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = v.label or "", placeholder = "Name", width = 140, onChange = "onTileRenameChange" }),
         ui.button({ text = "Rename", variant = "ghost", onClick = function() renameSelectedCell() end }),
       }
-      if v.kind == "app" then
+      if v.kind == "folder" then
+        table.insert(editRow2, ui.button({ text = "Open", variant = "ghost", onClick = function() openFolderAt(selectedCell) end }))
+      end
+      if v.kind == "app" or v.kind == "folder" then
         table.insert(editRow2, ui.button({ text = "S", variant = "ghost", onClick = function() setSelectedCellSize("small") end }))
         table.insert(editRow2, ui.button({ text = "W", variant = "ghost", onClick = function() setSelectedCellSize("wide") end }))
         table.insert(editRow2, ui.button({ text = "L", variant = "ghost", onClick = function() setSelectedCellSize("large") end }))
@@ -1796,7 +2474,16 @@ function render()
   }
   if editRow2 then table.insert(rightChildren, ui.row({ gap = 6, align = "center" }, editRow2)) end
   if editRow3 then table.insert(rightChildren, ui.row({ gap = 6, align = "center" }, editRow3)) end
-  table.insert(rightChildren, ui.scroll({ flexGrow = 1 }, { ui.column({ gap = 10 }, gridChildren) }))
+  if folderMode then
+    table.insert(rightChildren, ui.row({ gap = 8, align = "center" }, {
+      ui.dropZone({ accepts = {"app", "folderitem"}, value = "back", onDrop = "onFolderItemDrop", direction = "row" }, {
+        ui.button({ glyph = "chevron-left", text = "Back", variant = "ghost", onClick = function() openFolderRef = nil; selectedFolderItem = 0; render() end }),
+      }),
+      ui.label({ text = folderMode.label or "Folder", fontSize = 14, fontWeight = "bold", flexGrow = 1 }),
+      ui.label({ text = tostring(#(folderMode.items or {})) .. " items", fontSize = 11, color = "on_surface/0.6" }),
+    }))
+  end
+  table.insert(rightChildren, ui.scroll({ flexGrow = 1 }, { ui.column({ gap = tileGapPx }, gridChildren) }))
 
   local right = ui.column({ gap = 10, width = 560, padding = 14 }, rightChildren)
 
@@ -1806,31 +2493,39 @@ function render()
   if cooldownLeft > 0 then
     scanAppsText = "Scan apps (" .. tostring(math.ceil(cooldownLeft / 1000)) .. "s)"
   end
+  -- Keys are essential here: without them the reconciler reuses button
+  -- controls by position when the foldout opens/closes, leaking stale
+  -- glyphs (e.g. chevron/power) onto neighbouring text-only buttons.
   local footerChildren = {
-    ui.label({ text = tostring(#apps) .. " apps", fontSize = 10, color = "on_surface/0.5", flexGrow = 1 }),
-    ui.button({ text = (showHidden and "Hide hidden" or "Show hidden"), variant = "ghost", onClick = "toggleShowHidden" }),
+    ui.label({ key = "apps-count", text = tostring(#apps) .. " apps", fontSize = 10, color = "on_surface/0.5", flexGrow = 1 }),
+    ui.button({ key = "toggle-hidden", glyph = showHidden and "eye-off" or "eye", variant = "ghost", glyphSize = 16, tooltip = showHidden and "Hide hidden" or "Show hidden", onClick = function() toggleShowHidden() end }),
   }
-  table.insert(footerChildren, ui.button({ text = scanAppsText, variant = "ghost", enabled = cooldownLeft <= 0, tooltip = "Scan apps", onClick = "rescanApps" }))
-  if detectGameLauncher() then
-    table.insert(footerChildren, ui.button({ text = "Scan games", variant = "ghost", enabled = not gameScanRequested and not scanRequested, tooltip = "Scan games via Game Launcher", onClick = function() onScanGamesClick() end }))
+  -- Scan foldout: options slide out to the left of the Scan toggle.
+  if scanFoldoutOpen then
+    table.insert(footerChildren, ui.button({ key = "scan-apps", text = scanAppsText, variant = "ghost", enabled = cooldownLeft <= 0, tooltip = "Scan apps", onClick = "rescanApps" }))
+    if detectGameLauncher() then
+      table.insert(footerChildren, ui.button({ key = "scan-games", text = "Scan games", variant = "ghost", enabled = not gameScanRequested and not scanRequested, tooltip = "Scan games via Game Launcher", onClick = function() onScanGamesClick() end }))
+    end
   end
+  table.insert(footerChildren, ui.button({ key = "scan-toggle", glyph = scanFoldoutOpen and "chevron-right" or "chevron-left", text = "Scan", variant = "ghost", glyphSize = 14, tooltip = "Scan options", onClick = function() scanFoldoutOpen = not scanFoldoutOpen; render() end }))
   local dupeCount = #duplicateLosers()
   local dupeText = "Remove duplicates"
   if dupeCount > 0 then dupeText = "Remove duplicates (" .. tostring(dupeCount) .. ")" end
-  table.insert(footerChildren, ui.button({ text = dupeText, variant = "ghost", tooltip = "Hide duplicate entries, preferring Steam games", onClick = function() removeDuplicates() end }))
-  table.insert(footerChildren, ui.button({ text = "Close", variant = "ghost", onClick = function() panel.close() end }))
-  table.insert(footerChildren, ui.button({ glyph = "settings", variant = "ghost", tooltip = "Settings", onClick = function() panel.close(); pcall(function() noctalia.runAsync({"noctalia","msg","settings-open"}) end) end }))
-  table.insert(footerChildren, ui.button({ glyph = "power", variant = "ghost", tooltip = "Power", onClick = function() pcall(function() noctalia.togglePanel("session") end); panel.close() end }))
+  table.insert(footerChildren, ui.button({ key = "remove-duplicates", text = dupeText, variant = "ghost", tooltip = "Hide duplicate entries, preferring Steam games", onClick = function() removeDuplicates() end }))
+  table.insert(footerChildren, ui.button({ key = "settings", glyph = "settings", variant = "ghost", tooltip = "Settings", onClick = function() panel.close(); pcall(function() noctalia.runAsync({"noctalia","msg","settings-open"}) end) end }))
+  table.insert(footerChildren, ui.button({ key = "power", glyph = "power", variant = "ghost", tooltip = "Power", onClick = function() pcall(function() noctalia.togglePanel("session") end); panel.close() end }))
 
-  panel.render(ui.column({ padding = 6, flexGrow = 1 }, {
+  local mainChildren = {
     ui.row({ gap = 0, flexGrow = 1 }, {
       left,
       ui.separator({ orientation = "vertical", thickness = 1, color = "outline_variant/0.4", spacing = 4 }),
       right,
     }),
-    ui.separator({ thickness = 1, color = "outline_variant/0.4", spacing = 4 }),
-    ui.row({ gap = 8, align = "center", justify = "space_between", paddingH = 8, paddingV = 4 }, footerChildren),
-  }))
+  }
+  table.insert(mainChildren, ui.separator({ thickness = 1, color = "outline_variant/0.4", spacing = 4 }))
+  table.insert(mainChildren, ui.row({ gap = 8, align = "center", justify = "space_between", paddingH = 8, paddingV = 4 }, footerChildren))
+
+  panel.render(ui.column({ padding = 6, flexGrow = 1 }, mainChildren))
 end
 
 function onOpen(context)
@@ -1843,6 +2538,10 @@ function onOpen(context)
   selectedCell = 0
   editingCell = 0
   pendingRender = false
+  scanFoldoutOpen = false
+  expandedFolderRef = nil
+  openFolderRef = nil
+  selectedFolderItem = 0
   gameLauncherChecked = false
   gameLauncherDirCache = nil
   gameScanRequested = false

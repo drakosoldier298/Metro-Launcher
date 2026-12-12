@@ -48,7 +48,7 @@ Example Umbriel bind:
 - Drag an app to the tile grid to place it.
 - Use `Edit` to open app details (path, name/icon/args overrides, add to tiles, open location, copy path, hide/unhide).
 - Use `H` to hide/unhide an app from the list.
-- Use `Scan apps` to rebuild the app cache. It has a 4-second cooldown: after a scan the button is disabled and shows a countdown (`Scan apps (Ns)`) until it can be used again. If alexander/game-launcher is installed and enabled, a separate **Scan games** button appears in the footer: it builds Game Launcher's scanner with `cc` on first use, runs it, then rescans Metro. A failed game scan still rescans apps.
+- Use the footer **Scan** foldout's `Scan apps` button to rebuild the app cache. It has a 4-second cooldown: after a scan the button is disabled and shows a countdown (`Scan apps (Ns)`) until it can be used again. If alexander/game-launcher is installed and enabled, a **Scan games** button also appears inside that foldout: it builds Game Launcher's scanner with `cc` on first use, runs it, then rescans Metro. A failed game scan still rescans apps.
 - Use `Remove duplicates` to hide entries that duplicate another visible entry under the same normalized name, preferring Steam game entries over Lutris/Heroic games, desktop apps, and AppImages. The count in the button label shows how many would be removed. Removed entries are hidden (not deleted) and can be restored with `Show hidden` + `Unhide`.
 
 ### Tiles (right)
@@ -56,6 +56,7 @@ Example Umbriel bind:
 - Tiles use a fixed-slot grid.
 - Click a tile to select it (this does not open editing); double-click to launch. Each tile also has a small `…` menu button in its bottom-right corner that opens its edit controls (click it again to close them).
 - Drag tiles to move them to a specific slot. Dragging a tile onto another tile of the same size swaps their places.
+- Folders: use **+ Folder** in the tiles toolbar to create one, drag apps/tiles onto it to file them inside (dragging the folder itself onto a same-size app tile swaps their places, like app-to-app drags), and double-click it to expand its apps in place in the grid, wrapping within the grid rows (click again to collapse; drag expanded items onto the grid to pull them out, or use **Open** in its edit controls for the full folder view, where dragging items onto Back moves them out; removing a folder unpacks its tiles into the grid). Folder tiles preview their first contained apps' icons. Dragging an app or tile onto a separator places it in that separator's section (first free slot, or a new row appended at the section end), so below-the-fold sections are reachable without scrolling.
 - Use `Arrange` to show empty grid slots.
 - Selected tile controls: rename, resize (`S` small 1x1, `W` wide 2x1, `L` large 2x2; neighbours reflow when resizing), remove, icon path, launch args, open location.
 - `+ Sep row` adds a separator row.
@@ -67,7 +68,8 @@ Example Umbriel bind:
 | `pinned` | string list | `["firefox", "org.kde.dolphin", "kitty", "code", "discord"]` | Legacy/default pinned app IDs used for initial migration when no grid layout exists. |
 | `tile_columns` | int | `4` | Initial tile columns used when creating a new layout. Existing saved layouts keep their saved column count; changing this does not rearrange a saved layout. |
 | `max_results` | int | `10` | Maximum number of apps shown in the left list while filtering. |
-| `list_action_size` | int | `24` | Size (px) of the small Hide/Edit buttons in the app list and the tile menu (`⋮`) buttons. |
+| `list_action_size` | int | `24` | Size (px) of the small Hide/Edit buttons in the app list and the tile menu (`…`) buttons. |
+| `compact_tiles` | bool | `false` | 80%-size tiles (96×88) in 5 columns so more fit on screen. Toggling this repacks your existing layout into the matching column count (5 on, 4 off). |
 
 ## Notes
 

@@ -16,10 +16,16 @@
       "label": "List action button size",
       "description": "Size (px) of the small Hide/Edit buttons in the app list and the tile menu buttons."
     },
-    "glyph": { "label": "Bar icon" },
+    "glyph": {
+      "label": "Bar icon"
+    },
     "label": {
       "label": "Bar label",
       "description": "Optional text next to the icon."
+    },
+    "compact_tiles": {
+      "label": "Compact tiles",
+      "description": "80%-size tiles (96x88) in 5 columns so more fit on screen. Switching this repacks your existing layout into the matching column count."
     }
   }
 }

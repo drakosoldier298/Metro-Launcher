@@ -37,6 +37,13 @@ max = 30
 step = 1
 
 [[setting]]
+key = "compact_tiles"
+type = "bool"
+label_key = "settings.compact_tiles.label"
+description_key = "settings.compact_tiles.description"
+default = false
+
+[[setting]]
 key = "list_action_size"
 type = "int"
 label_key = "settings.list_action_size.label"
