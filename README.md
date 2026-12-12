@@ -1,8 +1,10 @@
 # **AI DISCLOSURE**
-Ai was used to code the plugin in its entirety, Yes vibecoding bad, yes i hate it. Im learning Luau while the ai makes this, and im going to be slowly replacing the code it wrote with likely worse amateur human code. This project was originally for my own use But a few people showed interest in it. 
-Everything it does is checked by 2 other ais, a friend who can read luau, then me. things slip through, things will break. Ill fix shit as i go
-## What isnt ai then?
-The icon and any art used inside of it, I can make that, i do make it, The current thumbnail is using Noctalias generator
+AI was used to code the plugin in its entirety. Yes, vibecoding bad, yes I hate it. I'm learning Luau while the AI makes this, and I'm going to be slowly replacing the code it wrote with likely worse amateur human code. This project was originally for my own use, but a few people showed interest in it.
+Everything it does is checked by two other AIs, a friend who can read Luau, then me. Things slip through, things will break. I'll fix shit as I go.
+
+## What isn't AI, then?
+
+The icon and any art used inside of it — I can make that, I do make it. The current thumbnail uses Noctalia's generator.
 
 # Metro Launcher
 
