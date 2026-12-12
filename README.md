@@ -24,7 +24,7 @@ A hybrid Windows 7 / Windows 8.1 style launcher for Noctalia Shell. It provides 
 
 - `python3` is used to scan desktop entries and AppImage files in the background.
 - `gtk-launch` is used to launch desktop applications.
-- `xdg-open` is used to launch games (protocol URLs) imported from alexander/game-launcher's cache.
+- `xdg-open` is used to launch Steam/Lutris games (protocol URLs) imported from alexander/game-launcher's cache. Heroic games are launched through Heroic itself (its AppImage, flatpak, or `heroic` on PATH) because AppImage installs register no `heroic://` handler, so `xdg-open` would fall back to the browser.
 - `cc` is used only by the **Scan games** button to build alexander/game-launcher's scanner binary on first use, if it has not been built yet.
 
 ## Usage

@@ -1138,6 +1138,39 @@ local function coverIconFor(appId)
   return ""
 end
 
+-- Heroic often has no xdg handler (an AppImage install registers no
+-- heroic:// handler), so xdg-open falls back to the default browser.
+-- Launch Heroic directly with the deep-link URL instead: discovered
+-- Heroic AppImage first, then a flatpak install, then `heroic` on PATH.
+-- Returns false when no Heroic executable is found (caller notifies
+-- rather than opening the browser).
+local function launchHeroicUrl(url)
+  for _, a in ipairs(apps) do
+    local aid = tostring(a.id or "")
+    if string.match(aid, "^appimage:") and string.find(lower(aid), "heroic", 1, true) then
+      pcall(function() noctalia.runAsync({ string.sub(aid, 10), url }) end)
+      return true
+    end
+  end
+  local flatpakDesktop = "/usr/share/applications/com.heroicgameslauncher.hgl.desktop"
+  local okFlatpak, hasFlatpak = pcall(function() return noctalia.fileExists(flatpakDesktop) end)
+  if okFlatpak and hasFlatpak then
+    pcall(function() noctalia.runAsync({ "flatpak", "run", "com.heroicgameslauncher.hgl", url }) end)
+    return true
+  end
+  local pathEnv = ""
+  pcall(function() pathEnv = noctalia.getenv("PATH") or "" end)
+  for dir in string.gmatch(pathEnv, "[^:]+") do
+    local candidate = dir .. "/heroic"
+    local okBin, hasBin = pcall(function() return noctalia.fileExists(candidate) end)
+    if okBin and hasBin then
+      pcall(function() noctalia.runAsync({ candidate, url }) end)
+      return true
+    end
+  end
+  return false
+end
+
 -- Launch an app. argsText is the tile's saved launch arguments (nil for
 -- list/search launches, whose discovered records carry no arguments of
 -- their own). It is split into an argv vector and passed as arguments,
@@ -1155,7 +1188,13 @@ local function launchApp(app, argsText)
       if rec then url = tostring(rec.url or "") end
     end
     if validGameUrl(url) then
-      pcall(function() noctalia.runAsync({"xdg-open", url}) end)
+      if string.match(url, "^heroic://") then
+        if not launchHeroicUrl(url) then
+          pcall(function() noctalia.notify("Metro", "Heroic Games Launcher not found -- cannot launch " .. (app.name or id)) end)
+        end
+      else
+        pcall(function() noctalia.runAsync({"xdg-open", url}) end)
+      end
     else
       pcall(function() noctalia.notify("Metro", "Invalid game launch URL for " .. id) end)
     end
