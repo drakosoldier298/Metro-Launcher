@@ -1,3 +1,7 @@
+# **AI DISCLOSURE**
+Ai was used to code the plugin in its entirety, Yes vibecoding bad, yes i hate it. Im learning Luau while the ai makes this, and im going to be slowly replacing the code it wrote with likely worse amateur human code. This project was originally for my own use But a few people showed interest in it. 
+Everything it does is checked by 2 other ais, a friend who can read luau, then me. things slip through, things will break. Ill fix shit as i go
+
 # Metro Launcher
 
 A hybrid Windows 7 / Windows 8.1 style launcher for Noctalia Shell. It provides a searchable app list on the left and a fixed-slot tile grid on the right.
