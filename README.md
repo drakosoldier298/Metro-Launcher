@@ -48,6 +48,7 @@ Example Umbriel bind:
 - Type to filter apps.
 - Click an app to launch it.
 - Drag an app to the tile grid to place it.
+- Organize the list with user-made groups: use **+ Group** to create one, drag apps onto a group header to move them in (drag onto **Ungrouped** to move them back out, or use **Add to group** in the app's edit panel), and drag a group header onto another group to swap their positions (dropping on **Ungrouped** sends it last), and use the header's chevron to collapse it or its `…` menu to rename/delete it. Groups are a browsing aid only — they disappear entirely while a search is typed (results show their group name as a subtitle), and they are independent of tile folders on the right. Click a group header to select it, then press `Delete` to delete it, the same as tiles.
 - Use `Edit` to open app details (path, name/icon/args overrides, add to tiles, open location, copy path, hide/unhide).
 - Use `H` to hide/unhide an app from the list.
 - Use the footer **Scan** foldout's `Scan apps` button to rebuild the app cache. It has a 4-second cooldown: after a scan the button is disabled and shows a countdown (`Scan apps (Ns)`) until it can be used again. If alexander/game-launcher is installed and enabled, a **Scan games** button also appears inside that foldout: it builds Game Launcher's scanner with `cc` on first use, runs it, then rescans Metro. A failed game scan still rescans apps.
@@ -57,7 +58,7 @@ Example Umbriel bind:
 
 - Tiles use a fixed-slot grid.
 - Click a tile to select it (this does not open editing); double-click to launch. Each tile also has a small `…` menu button in its bottom-right corner that opens its edit controls (click it again to close them).
-- Drag tiles to move them to a specific slot. Dragging a tile onto another tile of the same size swaps their places.
+- Drag tiles to move them to a specific slot. Dragging a tile onto another tile of the same size swaps their places. Pressing `Delete` while a tile is selected removes it (a folder unpacks its tiles into the grid instead of deleting them).
 - Folders: use **+ Folder** in the tiles toolbar to create one, drag apps/tiles onto it to file them inside (dragging the folder itself onto a same-size app tile swaps their places, like app-to-app drags), and double-click it to expand its apps in place in the grid, wrapping within the grid rows (click again to collapse; drag expanded items onto the grid to pull them out, or use **Open** in its edit controls for the full folder view, where dragging items onto Back moves them out; removing a folder unpacks its tiles into the grid). Folder tiles preview their first contained apps' icons. Dragging an app or tile onto a separator places it in that separator's section (first free slot, or a new row appended at the section end), so below-the-fold sections are reachable without scrolling.
 - Use `Arrange` to show empty grid slots.
 - Selected tile controls: rename, resize (`S` small 1x1, `W` wide 2x1, `L` large 2x2; neighbours reflow when resizing), remove, icon path, launch args, open location.

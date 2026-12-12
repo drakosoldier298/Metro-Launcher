@@ -15,6 +15,12 @@ local listEditName = ""
 local listEditIcon = ""
 local listEditArgs = ""
 local hiddenApps = {}
+local listGroups = {}
+local renamingListGroupId = ""
+local listGroupRenameText = ""
+local openListGroupMenuId = ""
+local selectedListGroupId = ""
+local listGroupSeq = 0
 local dupeLosersCache = nil
 local showHidden = false
 local scanFoldoutOpen = false
@@ -150,6 +156,218 @@ local function loadHidden()
     if type(id) == "string" and id ~= "" then hiddenApps[id] = true end
   end
   dupeLosersCache = nil
+end
+
+-- User-made groups for the left app list (browsing only; hidden while
+-- searching). Independent of tile folders and of the app cache.
+local function listGroupsPath()
+  local dir = noctalia.pluginDataDir()
+  if not dir then return nil end
+  return dir .. "/list-groups.json"
+end
+
+local function saveListGroups()
+  local path = listGroupsPath()
+  if not path then return end
+  local ok, encoded = pcall(function() return noctalia.json.encode({ version = 1, groups = listGroups }) end)
+  if ok and type(encoded) == "string" then pcall(function() noctalia.writeFile(path, encoded) end) end
+end
+
+local function loadListGroups()
+  local path = listGroupsPath()
+  if not path then return end
+  local raw = noctalia.readFile(path)
+  if type(raw) ~= "string" or raw == "" then return end
+  local ok, data = pcall(function() return noctalia.json.decode(raw) end)
+  if not ok or type(data) ~= "table" or type(data.groups) ~= "table" then return end
+  local groups = {}
+  local seenGroupIds = {}
+  local seenAppIds = {}
+  for _, g in ipairs(data.groups) do
+    if type(g) == "table" and type(g.id) == "string" and g.id ~= "" and not seenGroupIds[g.id] then
+      seenGroupIds[g.id] = true
+      local name = trim(tostring(g.name or ""))
+      if name == "" then name = "Group" end
+      local appIds = {}
+      if type(g.appIds) == "table" then
+        for _, id in ipairs(g.appIds) do
+          if type(id) == "string" and id ~= "" and not seenAppIds[id] then
+            seenAppIds[id] = true
+            table.insert(appIds, id)
+          end
+        end
+      end
+      table.insert(groups, { id = g.id, name = name, collapsed = (g.collapsed == true), appIds = appIds })
+    end
+  end
+  listGroups = groups
+end
+
+local function groupOfApp(appId)
+  local id = tostring(appId or "")
+  if id == "" then return nil end
+  for _, g in ipairs(listGroups) do
+    for _, memberId in ipairs(g.appIds or {}) do
+      if memberId == id then return g end
+    end
+  end
+  return nil
+end
+
+local function newListGroupId()
+  local taken = {}
+  for _, g in ipairs(listGroups) do taken[g.id] = true end
+  local id = ""
+  repeat
+    listGroupSeq = listGroupSeq + 1
+    id = "g" .. tostring(listGroupSeq)
+  until not taken[id]
+  return id
+end
+
+local function createListGroup()
+  local g = { id = newListGroupId(), name = "New group", collapsed = false, appIds = {} }
+  table.insert(listGroups, g)
+  pcall(function() saveListGroups() end)
+  return g
+end
+
+local function deleteListGroup(groupId)
+  for i, g in ipairs(listGroups) do
+    if g.id == groupId then
+      table.remove(listGroups, i)
+      break
+    end
+  end
+  if renamingListGroupId == groupId then renamingListGroupId = "" end
+  if openListGroupMenuId == groupId then openListGroupMenuId = "" end
+  if selectedListGroupId == groupId then selectedListGroupId = "" end
+  pcall(function() saveListGroups() end)
+end
+
+local function renameListGroup(groupId, name)
+  local trimmed = trim(tostring(name or ""))
+  if trimmed == "" then return end
+  for _, g in ipairs(listGroups) do
+    if g.id == groupId then g.name = trimmed; break end
+  end
+  pcall(function() saveListGroups() end)
+end
+
+local function moveAppToGroup(appId, groupId)
+  local id = tostring(appId or "")
+  if id == "" then return end
+  for _, g in ipairs(listGroups) do
+    local kept = {}
+    for _, memberId in ipairs(g.appIds or {}) do
+      if memberId ~= id then table.insert(kept, memberId) end
+    end
+    g.appIds = kept
+  end
+  if groupId ~= nil and groupId ~= "" and groupId ~= "__ungrouped__" then
+    for _, g in ipairs(listGroups) do
+      if g.id == groupId then table.insert(g.appIds, id); break end
+    end
+  end
+  pcall(function() saveListGroups() end)
+end
+
+-- Options for the app editor's group dropdown: Ungrouped first, then each
+-- group in order, then a "+ New group..." entry. selectedIndex is 0-based
+-- (Ungrouped = 0, first group = 1, ...), matching ui.select.
+local function listGroupOptionsFor(appId)
+  local options = { "Ungrouped" }
+  for _, g in ipairs(listGroups) do table.insert(options, g.name) end
+  table.insert(options, "+ New group...")
+  local sel = 0
+  local current = groupOfApp(appId)
+  if current then
+    for i, g in ipairs(listGroups) do
+      if g == current then sel = i; break end
+    end
+  end
+  return options, sel
+end
+
+local function applyListGroupSelect(appId, idx)
+  if idx == 0 then
+    moveAppToGroup(appId, "__ungrouped__")
+    return nil, false
+  end
+  if idx >= 1 and idx <= #listGroups then
+    moveAppToGroup(appId, listGroups[idx].id)
+    return listGroups[idx], false
+  end
+  local g = createListGroup()
+  moveAppToGroup(appId, g.id)
+  return g, true
+end
+
+local function reorderListGroups(srcId, targetId)
+  local srcIndex = nil
+  for i, g in ipairs(listGroups) do
+    if g.id == srcId then srcIndex = i; break end
+  end
+  if not srcIndex then return end
+  local target = tostring(targetId or "")
+  if target == srcId then return end
+  if target == "__ungrouped__" or target == "" then
+    local group = table.remove(listGroups, srcIndex)
+    table.insert(listGroups, group)
+    pcall(function() saveListGroups() end)
+    return
+  end
+  for i, g in ipairs(listGroups) do
+    if g.id == target then
+      listGroups[srcIndex], listGroups[i] = listGroups[i], listGroups[srcIndex]
+      pcall(function() saveListGroups() end)
+      return
+    end
+  end
+  local group = table.remove(listGroups, srcIndex)
+  table.insert(listGroups, group)
+  pcall(function() saveListGroups() end)
+end
+
+function onListGroupDrop(payload, value, dragType)
+  if trim(query) ~= "" then return end
+  -- The host drop callback carries only (payload, value) -- no drag type --
+  -- so group drags encode their kind in the payload prefix, like tile
+  -- drags ("listgroup:<id>"). dragType is still accepted for direct calls.
+  local p = tostring(payload or "")
+  local srcGroupId = string.match(p, "^listgroup:(.+)$")
+  if srcGroupId or dragType == "listgroup" then
+    reorderListGroups(srcGroupId or p, tostring(value or ""))
+    render()
+    return
+  end
+  if p == "" then return end
+  moveAppToGroup(p, tostring(value or ""))
+  render()
+end
+
+function onListGroupRenameChange(v)
+  listGroupRenameText = tostring(v or "")
+end
+
+-- Native context menu (right-click on the header's dots button).
+function onListGroupMenuAction(actionId, groupId)
+  local gid = tostring(groupId or "")
+  local g = nil
+  for _, candidate in ipairs(listGroups) do
+    if candidate.id == gid then g = candidate; break end
+  end
+  if not g then return end
+  if actionId == "rename" then
+    openListGroupMenuId = ""
+    renamingListGroupId = gid
+    listGroupRenameText = g.name
+    render()
+  elseif actionId == "delete" then
+    openListGroupMenuId = ""
+    deleteListGroup(gid)
+    render()
+  end
 end
 
 local function isHiddenApp(id)
@@ -1450,6 +1668,27 @@ local function removeSelectedCell()
   render()
 end
 
+-- Delete key removes the selected tile -- or the selected list group
+-- when browsing (capture_keys in plugin.toml). Clicking a group header
+-- selects it and clears the tile selection, and vice versa, so the two
+-- never compete. Ignored while editing text (tile controls or group
+-- rename open), in folder view, on key release, and on held-key repeats.
+function onKey(chord, pressed, repeated)
+  if chord == nil or lower(chord) ~= "delete" then return end
+  if not pressed or repeated then return end
+  if openFolderRef or editingCell ~= 0 or renamingListGroupId ~= "" then return end
+  if trim(query) == "" and selectedListGroupId ~= "" and selectedListGroupId ~= "__ungrouped__" then
+    deleteListGroup(selectedListGroupId)
+    selectedListGroupId = ""
+    render()
+    return
+  end
+  if selectedCell < 1 or selectedCell > totalCells() then return end
+  local v = cells[selectedCell]
+  if type(v) ~= "table" or isSkipCell(v) then return end
+  removeSelectedCell()
+end
+
 local function addFolder()
   local idx = findFirstFreeSlot("small")
   if not idx then
@@ -1841,7 +2080,7 @@ function openAppMenu(appId)
   end)
 end
 
-local function makeAppRow(app, index)
+local function makeAppRow(app, index, groupName)
   local selected = (index == selectedIndex)
   local props = { key = "app-" .. tostring(app.id), gap = 8, align = "center", paddingH = 10, paddingV = 8, radius = 8 }
   if selected then props.fill = "primary/0.18" end
@@ -1866,7 +2105,7 @@ local function makeAppRow(app, index)
       iconNode,
       ui.column({ gap = 2, flexGrow = 1 }, {
         ui.label({ text = nameText, fontSize = 13, fontWeight = selected and "bold" or "normal", maxLines = 1, color = hidden and "on_surface/0.45" or nil }),
-        ui.label({ text = (app.generic ~= "" and app.generic or app.id), fontSize = 10, color = "on_surface/0.6", maxLines = 1 }),
+        ui.label({ text = (groupName ~= nil and groupName ~= "" and groupName or (app.generic ~= "" and app.generic or app.id)), fontSize = 10, color = "on_surface/0.6", maxLines = 1 }),
       }),
     }),
     ui.row({ gap = 2, align = "center" }, {
@@ -1878,6 +2117,7 @@ end
 
 local function selectCellForEdit(index, cell)
   selectedCell = index
+  selectedListGroupId = ""
   editingCell = index
   renameText = cell.label or ""
   editIconText = cell.icon or ""
@@ -1922,7 +2162,7 @@ local function makeCell(index)
     local sepProps = { key = "sep-" .. tostring(index), gap = 8, align = "center", paddingH = 6, paddingV = 4, radius = 6 }
     if isSel then sepProps.fill = "primary/0.12" end
     local sepRow = ui.row(sepProps, {
-      ui.dragSource({ dragType = "tile", payload = "tile:" .. tostring(index), flexGrow = 1, tooltip = "Edit group", onClick = function() selectedCell = index; editingCell = 0; render() end }, {
+      ui.dragSource({ dragType = "tile", payload = "tile:" .. tostring(index), flexGrow = 1, tooltip = "Edit group", onClick = function() selectedCell = index; selectedListGroupId = ""; editingCell = 0; render() end }, {
         ui.row({ gap = 8, align = "center", flexGrow = 1 }, {
           ui.label({ text = (v.label ~= "" and v.label or "Group"), fontSize = 12, fontWeight = "bold", color = "on_surface/0.8" }),
           ui.separator({ thickness = 1, color = "outline_variant/0.5", flexGrow = 1 }),
@@ -1993,6 +2233,7 @@ local function makeCell(index)
           return
         end
         selectedCell = index
+        selectedListGroupId = ""
         editingCell = 0
         render()
       end }, { tileContent }),
@@ -2049,6 +2290,7 @@ local function makeCell(index)
           return
         end
         selectedCell = index
+        selectedListGroupId = ""
         editingCell = 0
         render()
       end }, { tileContent }),
@@ -2069,7 +2311,7 @@ local function makeCell(index)
     borderWidth = 1,
   })
   return ui.dropZone({ accepts = {"app","tile","folderitem"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, {
-    ui.dragSource({ dragType = "tile", payload = "tile:" .. tostring(index), onClick = function() selectedCell = index; editingCell = 0; render() end }, { box })
+    ui.dragSource({ dragType = "tile", payload = "tile:" .. tostring(index), onClick = function() selectedCell = index; selectedListGroupId = ""; editingCell = 0; render() end }, { box })
   })
 end
 
@@ -2196,6 +2438,90 @@ function onFolderItemDrop(payload, value, dragType)
   end
 end
 
+local function makeListGroupHeader(group, visibleCount)
+  local gid = group and group.id or "__ungrouped__"
+  local children = {}
+  if group then
+    table.insert(children, ui.button({ key = "lgroup-toggle-" .. gid, glyph = group.collapsed and "chevron-right" or "chevron-down", variant = "ghost", glyphSize = 14, width = 22, height = 22, tooltip = group.collapsed and "Expand group" or "Collapse group", onClick = function()
+      group.collapsed = not group.collapsed
+      pcall(function() saveListGroups() end)
+      render()
+    end }))
+  end
+  local renaming = group ~= nil and renamingListGroupId == gid
+  -- The name/count area is the drag handle for rearranging groups; the
+  -- chevron and dots buttons stay outside it so their clicks never drag.
+  local nameRow = ui.row({ gap = 6, align = "center", flexGrow = 1, onClick = (group == nil and function()
+    selectedListGroupId = ""
+    selectedCell = 0
+    editingCell = 0
+    render()
+  end or nil) }, {
+    ui.label({ text = group and group.name or "Ungrouped", fontSize = 12, fontWeight = "bold", color = "on_surface/0.85", flexGrow = 1, maxLines = 1 }),
+    ui.label({ text = tostring(visibleCount), fontSize = 10, color = "on_surface/0.6" }),
+  })
+  if group then
+    table.insert(children, ui.dragSource({ dragType = "listgroup", payload = "listgroup:" .. gid, flexGrow = 1, tooltip = group.name .. " (drag to rearrange)", onClick = function()
+      if selectedListGroupId == gid then selectedListGroupId = "" else selectedListGroupId = gid end
+      selectedCell = 0
+      editingCell = 0
+      render()
+    end }, { nameRow }))
+  else
+    table.insert(children, nameRow)
+  end
+  if group and not renaming then
+    table.insert(children, ui.button({ key = "lgroup-menu-" .. gid, glyph = "dots", variant = "ghost", glyphSize = 14, width = 24, height = 24, tooltip = "Group options", onClick = function()
+      openListGroupMenuId = (openListGroupMenuId == gid and "" or gid)
+      render()
+    end, onRightClick = function()
+      pcall(function()
+        panel.openContextMenu({ items = { { id = "rename", label = "Rename" }, { id = "delete", label = "Delete" } }, onActivate = "onListGroupMenuAction", context = gid })
+      end)
+    end }))
+  end
+  local row = ui.row({ key = "lgroup-head-" .. gid, gap = 4, align = "center", paddingH = 6, paddingV = 4, radius = 6, fill = (group ~= nil and selectedListGroupId == gid) and "primary/0.18" or nil }, children)
+  local drop = ui.dropZone({ accepts = {"app", "listgroup"}, value = gid, onDrop = "onListGroupDrop", direction = "row", flexGrow = 1 }, { row })
+  if not renaming then
+    if openListGroupMenuId == gid then
+      -- Dots dropdown: Rename/Delete on their own row under the header.
+      -- (Right-clicking the dots opens the native context menu instead.)
+      local menuRow = ui.row({ key = "lgroup-menu-row-" .. gid, gap = 6, align = "center", paddingH = 28, paddingV = 2 }, {
+        ui.button({ text = "Rename", variant = "ghost", onClick = function()
+          openListGroupMenuId = ""
+          renamingListGroupId = gid
+          listGroupRenameText = group.name
+          render()
+        end }),
+        ui.button({ text = "Delete", variant = "ghost", onClick = function()
+          openListGroupMenuId = ""
+          deleteListGroup(gid)
+          render()
+        end }),
+      })
+      return ui.column({ key = "lgroup-wrap-" .. gid, gap = 2 }, { drop, menuRow })
+    end
+    return drop
+  end
+  -- Rename controls get their own full-width row below the header: inside
+  -- the header row the input's flexGrow does not propagate through the
+  -- dropZone wrapper and it collapses to a few pixels wide.
+  local saveRename = function()
+    renameListGroup(gid, listGroupRenameText)
+    renamingListGroupId = ""
+    render()
+  end
+  local renameRow = ui.row({ key = "lgroup-rename-row-" .. gid, gap = 6, align = "center", paddingH = 6, paddingV = 4 }, {
+    ui.input({ key = "lgroup-rename-" .. gid .. "-" .. tostring(openCount), value = listGroupRenameText, placeholder = "Group name", flexGrow = 1, height = 34, controlSize = "lg", focus = true, onChange = "onListGroupRenameChange", onSubmit = function() saveRename() end }),
+    ui.button({ text = "Save", variant = "ghost", height = 34, onClick = function() saveRename() end }),
+    ui.button({ text = "X", variant = "ghost", height = 34, onClick = function()
+      renamingListGroupId = ""
+      render()
+    end }),
+  })
+  return ui.column({ key = "lgroup-wrap-" .. gid, gap = 2 }, { drop, renameRow })
+end
+
 function render()
   iconRenderSeq = iconRenderSeq + 1
   iconDeadlineMs = metroNowMs() + 12
@@ -2205,14 +2531,61 @@ function render()
   if selectedIndex > #results then selectedIndex = 1 end
   if selectedIndex < 1 then selectedIndex = 1 end
 
+  local browsing = (trim(query) == "")
+  local groupByApp = {}
+  if #listGroups > 0 then
+    for _, g in ipairs(listGroups) do
+      for _, id in ipairs(g.appIds or {}) do
+        if not groupByApp[id] then groupByApp[id] = g end
+      end
+    end
+  end
+
   local listChildren = {}
   if loading or scanRequested or gameScanRequested then
     table.insert(listChildren, ui.label({ text = "Scanning apps in background... " .. tostring(#apps) .. " found so far", color = "on_surface/0.7", fontSize = 12 }))
   end
-  if #results == 0 and not loading and not scanRequested then
+  if browsing and #listGroups > 0 and (#results > 0 or loading or scanRequested or gameScanRequested) then
+    -- Grouped browsing. Row creation is capped at the same 120 the flat
+    -- list uses, so collapsing groups frees capacity for later groups
+    -- instead of rendering every visible app at once.
+    local flatIndexById = {}
+    for i, a in ipairs(results) do flatIndexById[a.id] = i end
+    local counts = {}
+    local visibleApps = {}
+    for _, a in ipairs(apps) do
+      if showHidden or not isHiddenApp(a.id) then
+        table.insert(visibleApps, a)
+        local g = groupByApp[a.id]
+        local k = g and g.id or "__ungrouped__"
+        counts[k] = (counts[k] or 0) + 1
+      end
+    end
+    local rendered = 0
+    local function appendGroupRows(group)
+      if group and group.collapsed then return end
+      for _, a in ipairs(visibleApps) do
+        if rendered >= 120 then break end
+        local g = groupByApp[a.id]
+        if (group == nil and g == nil) or (group ~= nil and g == group) then
+          table.insert(listChildren, makeAppRow(a, flatIndexById[a.id] or 0))
+          rendered = rendered + 1
+        end
+      end
+    end
+    for _, g in ipairs(listGroups) do
+      table.insert(listChildren, makeListGroupHeader(g, counts[g.id] or 0))
+      appendGroupRows(g)
+    end
+    table.insert(listChildren, makeListGroupHeader(nil, counts["__ungrouped__"] or 0))
+    appendGroupRows(nil)
+  elseif #results == 0 and not loading and not scanRequested then
     table.insert(listChildren, ui.label({ text = "No apps found", color = "on_surface/0.6", fontSize = 13 }))
   else
-    for i, app in ipairs(results) do table.insert(listChildren, makeAppRow(app, i)) end
+    for i, app in ipairs(results) do
+      local g = groupByApp[app.id]
+      table.insert(listChildren, makeAppRow(app, i, g and g.name or nil))
+    end
   end
 
   local leftChildren = {
@@ -2227,9 +2600,22 @@ function render()
     ui.label({ text = (trim(query) == "" and "All apps" or "Search results") .. " (drag or + to place)", fontSize = 11, color = "on_surface/0.6" }),
   }
 
+  if browsing then
+    leftChildren[3] = ui.row({ gap = 6, align = "center" }, {
+      ui.label({ text = "All apps (drag or + to place)", fontSize = 11, color = "on_surface/0.6", flexGrow = 1 }),
+      ui.button({ text = "+ Group", variant = "ghost", onClick = function()
+        local g = createListGroup()
+        renamingListGroupId = g.id
+        listGroupRenameText = g.name
+        render()
+      end }),
+    })
+  end
+
   if listSelectedAppId ~= "" then
     local a = appById(listSelectedAppId)
     local p = appPath({ id = listSelectedAppId }) or listSelectedAppId
+    local groupOptions, groupSelIndex = listGroupOptionsFor(listSelectedAppId)
     table.insert(leftChildren, ui.column({ gap = 6, padding = 8, radius = 8, fill = "surface_container/0.35", border = "outline_variant/0.3", borderWidth = 1 }, {
       ui.row({ gap = 6, align = "center" }, {
         ui.label({ text = (a and a.name or listSelectedAppId), fontSize = 12, fontWeight = "bold", flexGrow = 1, maxLines = 1 }),
@@ -2240,6 +2626,18 @@ function render()
       ui.input({ key = "lname-" .. tostring(openCount), value = listEditName, placeholder = "Tile name override", onChange = "onListNameChange" }),
       ui.input({ key = "licon-" .. tostring(openCount), value = listEditIcon, placeholder = "Icon path (optional)", onChange = "onListIconChange" }),
       ui.input({ key = "largs-" .. tostring(openCount), value = listEditArgs, placeholder = "Launch args", onChange = "onListArgsChange" }),
+      ui.row({ gap = 6, align = "center" }, {
+        ui.label({ text = "Add to group", fontSize = 11, color = "on_surface/0.7" }),
+        ui.select({ key = "lgroup-select-" .. tostring(listSelectedAppId), options = groupOptions, selectedIndex = groupSelIndex, flexGrow = 1, controlSize = "sm", tooltip = "Move app to group", onChange = function(value)
+          local idx = tonumber(value) or 0
+          local g, created = applyListGroupSelect(listSelectedAppId, idx)
+          if created and g then
+            renamingListGroupId = g.id
+            listGroupRenameText = g.name
+          end
+          render()
+        end }),
+      }),
       ui.row({ gap = 6, align = "center" }, {
         ui.button({ text = "Open location", variant = "ghost", onClick = "openListAppLocation" }),
         ui.button({ text = "Copy path", variant = "ghost", onClick = "copyListAppPath" }),
@@ -2551,6 +2949,10 @@ function onOpen(context)
   openCount = openCount + 1
   pcall(function() loadGrid() end)
   pcall(function() loadHidden() end)
+  renamingListGroupId = ""
+  openListGroupMenuId = ""
+  selectedListGroupId = ""
+  pcall(function() loadListGroups() end)
   local coldOpen = false
   if not appsLoaded and not loading then
     coldOpen = true
