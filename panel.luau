@@ -703,7 +703,7 @@ local function startBackgroundScan()
   local okDir, dir = pcall(function() return noctalia.pluginDir() end)
   if not okDir or type(dir) ~= "string" or dir == "" then return end
   scanRequested = true
-  -- The scan itself (scan_apps.py, shared with the /m launcher provider)
+  -- The scan itself (scan_apps.py)
   -- runs outside Luau so it does not count against the script CPU budget.
   noctalia.runAsync({"python3", dir .. "/scan_apps.py", path}, function(result)
     scanRequested = false

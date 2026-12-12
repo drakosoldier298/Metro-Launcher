@@ -17,7 +17,7 @@ A hybrid Windows 7 / Windows 8.1 style launcher for Noctalia Shell. It provides 
 | Field | Value |
 | --- | --- |
 | ID | `dae/metro-launcher` |
-| Entries | Bar widget: `metro`; panel: `mlauncher`; launcher provider: `apps` |
+| Entries | Bar widget: `metro`; panel: `mlauncher` |
 | Launcher Prefix | `/m` |
 
 ## Requirements
@@ -30,8 +30,6 @@ A hybrid Windows 7 / Windows 8.1 style launcher for Noctalia Shell. It provides 
 ## Usage
 
 Add the bar widget `dae/metro-launcher:metro` to your bar to toggle the launcher.
-
-The launcher provider also appears in Noctalia's normal launcher search (`include_in_global_search = true`). You can also use the `/m` prefix to search apps from this plugin. It works on a fresh install too: if no app cache exists yet, it starts the same background scan the panel uses (`scan_apps.py`) and refreshes its results when the scan finishes. It also reloads the cache when it changes on disk, so a panel **Scan apps** is picked up by `/m` without reloading anything.
 
 Open the panel from a command/keybind:
 
@@ -79,7 +77,7 @@ Example Umbriel bind:
 ## Notes
 
 - App discovery scans common desktop entry locations (`/usr/share/applications`, `/usr/local/share/applications`, `~/.local/share/applications`, Flatpak/Snap export dirs, and XDG data dirs) and AppImages in `~/Applications`, `~/AppImages`, and `~/.local/bin`.
-- Games from [alexander/game-launcher](https://noctalia.dev/plugins/community/game-launcher) also appear in the list, tiles, and `/m` results when its scanner cache (`$XDG_CACHE_HOME/gamelauncher/games.json`, written after you first open Game Launcher or search `/g` in the built-in launcher) is present. There is no API for a panel to query other plugins' launcher providers directly, so Metro reads that cache file and launches the validated `steam://` / `lutris:` / `heroic://` URLs it contains. To refresh that cache itself, use **Scan games** (or open Game Launcher once, since its panel scans on open), then **Scan apps** re-imports it. Custom tile launch args do not apply to game protocol launches.
+- Games from [alexander/game-launcher](https://noctalia.dev/plugins/community/game-launcher) also appear in the list and tiles when its scanner cache (`$XDG_CACHE_HOME/gamelauncher/games.json`, written after you first open Game Launcher or search `/g` in the built-in launcher) is present. There is no API for a panel to query other plugins' launcher providers directly, so Metro reads that cache file and launches the validated `steam://` / `lutris:` / `heroic://` URLs it contains. To refresh that cache itself, use **Scan games** (or open Game Launcher once, since its panel scans on open), then **Scan apps** re-imports it. Custom tile launch args do not apply to game protocol launches.
 - The plugin writes cache/layout state in its plugin data directory (`apps-cache.json`, `grid.json`, `hidden.json`).
 - No network calls are made by the plugin.
 - The panel uses `noctalia msg settings-open` for the settings button and toggles the built-in `session` panel for the power button.
