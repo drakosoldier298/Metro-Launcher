@@ -6,6 +6,8 @@ Everything it does is checked by two other AIs, a friend who can read Luau, then
 
 The icon and any art used inside of it - I can make that, I do make it. The current thumbnail uses Noctalia's generator.
 
+ok apparently the ai has decided to EDIT THE README AND REPLACE MY OWN NOTES TO IT WITH ITS OWN SPELLING FIXES AND EM DASHES AND SHIT ;-;
+i asked it to make sure it didnt include my weird spelling msitakes inside the code, because i had a stroke and if im not paying attention closely, i will have my hand lag and make typos alot. 
 # Metro Launcher
 
 A hybrid Windows 7 / Windows 8.1 style launcher for Noctalia Shell. It provides a searchable app list on the left and a fixed-slot tile grid on the right.
