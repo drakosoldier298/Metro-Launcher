@@ -4,7 +4,7 @@ Everything it does is checked by two other AIs, a friend who can read Luau, then
 
 ## What isn't AI, then?
 
-The icon and any art used inside of it — I can make that, I do make it. The current thumbnail uses Noctalia's generator.
+The icon and any art used inside of it - I can make that, I do make it. The current thumbnail uses Noctalia's generator.
 
 # Metro Launcher
 
