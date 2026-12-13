@@ -12,6 +12,10 @@
       "label": "Max search results",
       "description": "Maximum number of apps shown in the left list."
     },
+    "recent_added_max": {
+      "label": "Max recently added",
+      "description": "Maximum apps shown in Recently added at the top of the list. 0 hides the section."
+    },
     "list_action_size": {
       "label": "List action button size",
       "description": "Size (px) of the small Hide/Edit buttons in the app list and the tile menu buttons."

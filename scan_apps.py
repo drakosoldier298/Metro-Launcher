@@ -133,6 +133,13 @@ def collect_games(home):
     return games
 
 
+def file_mtime(path):
+    try:
+        return int(os.path.getmtime(path))
+    except OSError:
+        return 0
+
+
 def collect_apps(home):
     seen = set()
     apps = []
@@ -148,12 +155,18 @@ def collect_apps(home):
             desktop_id = filename[: -len(".desktop")]
             if desktop_id in seen:
                 continue
-            parsed = parse_desktop_entry(os.path.join(directory, filename))
+            desktop_path = os.path.join(directory, filename)
+            parsed = parse_desktop_entry(desktop_path)
             if parsed is None:
                 continue
             seen.add(desktop_id)
             apps.append(
-                {"id": desktop_id, "name": parsed["name"], "generic": parsed["generic"]}
+                {
+                    "id": desktop_id,
+                    "name": parsed["name"],
+                    "generic": parsed["generic"],
+                    "mtime": file_mtime(desktop_path),
+                }
             )
 
     appimage_dirs = [
@@ -182,6 +195,7 @@ def collect_apps(home):
                     "name": clean_appimage_name(filename),
                     "generic": "AppImage",
                     "exec": path,
+                    "mtime": file_mtime(path),
                 }
             )
 

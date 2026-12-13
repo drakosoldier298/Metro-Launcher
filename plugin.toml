@@ -37,6 +37,16 @@ max = 30
 step = 1
 
 [[setting]]
+key = "recent_added_max"
+type = "int"
+label_key = "settings.recent_added_max.label"
+description_key = "settings.recent_added_max.description"
+default = 4
+min = 0
+max = 30
+step = 1
+
+[[setting]]
 key = "compact_tiles"
 type = "bool"
 label_key = "settings.compact_tiles.label"
