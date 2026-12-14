@@ -12,6 +12,14 @@ i asked it to make sure it didnt include my weird spelling msitakes inside the c
 
 A hybrid Windows 7 / Windows 8.1 style launcher for Noctalia Shell. It provides a searchable app list on the left and a fixed-slot tile grid on the right.
 
+## Screenshots
+
+![Launcher overview: app list, tile grid, and control column](screenshots/overview.jpg)
+
+![Tile editor with the Panel buttons section](screenshots/editor.jpg)
+
+![Command mode: prefix a search with `>` to run a command](screenshots/command-mode.jpg)
+
 ## Plugin
 
 | Field | Value |
