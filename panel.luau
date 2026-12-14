@@ -46,7 +46,9 @@ local placeDraftLabel = ""
 local placeDraftPath = ""
 local placeDraftSeq = 0
 local customPlaces = {}
-local recentlyAddedCollapsed = false
+-- Collapsible Recently added section: global table, no chunk-local cost.
+-- Persisted in list-groups.json.
+sectionCollapsed = { recent = false }
 local letterRevealKey = ""
 local userDirsCache = nil
 local listActionSize = 24
@@ -230,7 +232,7 @@ end
 local function saveListGroups()
   local path = listGroupsPath()
   if not path then return end
-  local ok, encoded = pcall(function() return noctalia.json.encode({ version = 1, groups = listGroups, recentCollapsed = recentlyAddedCollapsed }) end)
+  local ok, encoded = pcall(function() return noctalia.json.encode({ version = 1, groups = listGroups, recentCollapsed = sectionCollapsed.recent }) end)
   if ok and type(encoded) == "string" then pcall(function() noctalia.writeFile(path, encoded) end) end
 end
 
@@ -262,7 +264,7 @@ local function loadListGroups()
     end
   end
   listGroups = groups
-  recentlyAddedCollapsed = (data.recentCollapsed == true)
+  sectionCollapsed.recent = (data.recentCollapsed == true)
 end
 
 local function groupOfApp(appId)
@@ -637,9 +639,57 @@ local function saveGrid()
   if ok and type(encoded) == "string" then pcall(function() noctalia.writeFile(path, encoded) end) end
 end
 
+local function insertRowsAt(row, count)
+  if count <= 0 then return end
+  local origRows = gridRows
+  gridRows = gridRows + count
+  ensureCells()
+  for r = origRows, row, -1 do
+    for c = 1, gridCols do
+      cells[cellIndex(r + count, c)] = cells[cellIndex(r, c)]
+    end
+  end
+  for r = row, row + count - 1 do
+    for c = 1, gridCols do
+      cells[cellIndex(r, c)] = false
+    end
+  end
+end
+
+-- Guarantee: tiles above the first separator row ("unorganized" tiles)
+-- always get a separator above them, so drag-to-separator placement works
+-- for that area too. Runs on load and when a separator row is added;
+-- never on removal (deleting it is the user's choice until next open).
+-- Returns true when a row was inserted (callers holding cell indexes
+-- must shift them down by gridCols).
+local function ensureTopSeparator()
+  local firstSepRow = nil
+  for r = 1, gridRows do
+    for c = 1, gridCols do
+      local cell = cells[cellIndex(r, c)]
+      if type(cell) == "table" and cell.kind == "separator" then firstSepRow = r; break end
+    end
+    if firstSepRow then break end
+  end
+  local topEnd = firstSepRow and (firstSepRow - 1) or gridRows
+  local hasTopTile = false
+  for r = 1, topEnd do
+    for c = 1, gridCols do
+      local cell = cells[cellIndex(r, c)]
+      if type(cell) == "table" and cell.kind ~= "separator" then hasTopTile = true; break end
+    end
+    if hasTopTile then break end
+  end
+  if not hasTopTile then return false end
+  if firstSepRow == 1 then return false end
+  insertRowsAt(1, 1)
+  cells[cellIndex(1, 1)] = { kind = "separator", label = "Main" }
+  pcall(function() saveGrid() end)
+  return true
+end
+
 local function loadGrid()
-  compactTiles = settingBool("compact_tiles", false)
-  tileGapPx = compactTiles and 8 or 10
+  compactTiles = settingBool("compact_tiles", false)  tileGapPx = compactTiles and 8 or 10
   local initCols = compactTiles and 5 or configuredCols()
   local path = gridPath()
   if path then
@@ -669,6 +719,7 @@ local function loadGrid()
           repackGridToCols(desiredCols)
           pcall(function() saveGrid() end)
         end
+        ensureTopSeparator()
         return
       end
     end
@@ -707,6 +758,7 @@ local function loadGrid()
             end
           end
         end
+        ensureTopSeparator()
         pcall(function() saveGrid() end)
         return
       end
@@ -724,6 +776,7 @@ local function loadGrid()
     end
   end
   pcall(function() saveGrid() end)
+  ensureTopSeparator()
 end
 
 local function parseDesktop(content, desktopId, dir)
@@ -1238,6 +1291,15 @@ end
 
 local function filteredApps()
   local q = trim(query)
+  if string.sub(q, 1, 1) == ">" then
+    -- Command mode: `>cmd args` runs the command directly (same argv
+    -- rules as command tiles, URLs open in the browser). The single
+    -- synthetic result drives the existing selection/Enter path.
+    local rest = trim(string.sub(q, 2))
+    SearchScope.scope, SearchScope.arg = "cmd", rest
+    if rest == "" then return {} end
+    return { { kind = "cmdrun", id = "cmdline", name = "Run: " .. rest, generic = "Command", cmd = rest } }
+  end
   local maxResults = 10
   local ok, mr = pcall(function() return noctalia.getConfig("max_results") end)
   if ok and tonumber(mr) then maxResults = tonumber(mr) end
@@ -1677,17 +1739,17 @@ end
 -- action kind, or a custom command/URL button). Keeps render() itself
 -- under the local limit.
 function ccPanelButtons(into)
-  table.insert(into, ui.label({ text = "Actions", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7" }))
+  table.insert(into, ui.label({ text = "Actions", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7", textAlign = "end" }))
   for i, b in ipairs(panelButtons) do
     if type(b) == "table" and b.kind == "cmd" then
       local bb = b
-      table.insert(into, ui.button({ key = "panel-btn-" .. tostring(i), text = tostring(bb.label or bb.cmd or "Command"), variant = "ghost", contentAlign = "start", tooltip = tostring(bb.cmd or ""), onClick = function() runCmdTile(bb) end }))
+      table.insert(into, ui.button({ key = "panel-btn-" .. tostring(i), text = tostring(bb.label or bb.cmd or "Command"), variant = "ghost", contentAlign = "end", tooltip = tostring(bb.cmd or ""), onClick = function() runCmdTile(bb) end }))
     else
       local aid = (type(b) == "table") and b.action or b
       local def = ActionTiles.def(aid)
       if def then
         local d = def
-        table.insert(into, ui.button({ key = "panel-btn-" .. tostring(i), text = d.label, variant = "ghost", glyph = d.glyph, contentAlign = "start", onClick = function()
+        table.insert(into, ui.button({ key = "panel-btn-" .. tostring(i), text = d.label, variant = "ghost", glyph = d.glyph, contentAlign = "end", onClick = function()
           runActionTile({ kind = "action", action = d.id })
         end }))
       end
@@ -1770,6 +1832,10 @@ end
 -- never through a shell.
 local function launchApp(app, argsText)
   if not app then return end
+  if app.kind == "cmdrun" then
+    runCmdTile({ kind = "cmd", cmd = tostring(app.cmd or "") })
+    return
+  end
   local id = tostring(app.id or "")
   local extraArgs = splitArgs(argsText or "")
   if string.match(id, "^game:") then
@@ -2593,6 +2659,7 @@ local function addSeparatorRow()
   ensureCells()
   local first = cellIndex(gridRows, 1)
   cells[first] = { kind="separator", label="New group" }
+  if ensureTopSeparator() then first = first + gridCols end
   selectedCell = first
   editingCell = first
   renameText = "New group"
@@ -2637,23 +2704,6 @@ local function findSlotInSection(startRow, endRow, spanCols, spanRows, ignoreInd
     end
   end
   return nil
-end
-
-local function insertRowsAt(row, count)
-  if count <= 0 then return end
-  local origRows = gridRows
-  gridRows = gridRows + count
-  ensureCells()
-  for r = origRows, row, -1 do
-    for c = 1, gridCols do
-      cells[cellIndex(r + count, c)] = cells[cellIndex(r, c)]
-    end
-  end
-  for r = row, row + count - 1 do
-    for c = 1, gridCols do
-      cells[cellIndex(r, c)] = false
-    end
-  end
 end
 
 -- Insert a tile at the first slot of a separator section, shifting the
@@ -3911,7 +3961,7 @@ function render()
     for i, a in ipairs(results) do flatIndexById[a.id] = i end
   end
   local recentApps = {}
-  if browsing then
+  if browsing and settingBool("show_recent_added", true) then
     local recentMax = 4
     local okMr, mr = pcall(function() return noctalia.getConfig("recent_added_max") end)
     if okMr and tonumber(mr) then recentMax = math.floor(tonumber(mr)) end
@@ -3945,15 +3995,15 @@ function render()
   -- chunking is needed.
   if #recentApps > 0 then
     table.insert(listChildren, ui.row({ key = "recent-head", gap = 4, align = "center", paddingH = 6, paddingV = 4 }, {
-      ui.button({ key = "recent-toggle", glyph = recentlyAddedCollapsed and "chevron-right" or "chevron-down", variant = "ghost", glyphSize = 14, width = 22, height = 22, tooltip = recentlyAddedCollapsed and "Expand Recently added" or "Collapse Recently added", onClick = function()
-        recentlyAddedCollapsed = not recentlyAddedCollapsed
+      ui.button({ key = "recent-toggle", glyph = sectionCollapsed.recent and "chevron-right" or "chevron-down", variant = "ghost", glyphSize = 14, width = 22, height = 22, tooltip = sectionCollapsed.recent and "Expand Recently added" or "Collapse Recently added", onClick = function()
+        sectionCollapsed.recent = not sectionCollapsed.recent
         pcall(function() saveListGroups() end)
         render()
       end }),
       ui.label({ text = "Recently added", fontSize = 12, fontWeight = "bold", color = "on_surface/0.85", flexGrow = 1, maxLines = 1 }),
       ui.label({ text = tostring(#recentApps), fontSize = 10, color = "on_surface/0.6" }),
     }))
-    if not recentlyAddedCollapsed then
+    if not sectionCollapsed.recent then
       for _, a in ipairs(recentApps) do
         table.insert(listChildren, makeAppRow(a, flatIndexById[a.id] or 0))
         noteLetter(a)
@@ -3988,7 +4038,14 @@ function render()
     table.insert(listChildren, makeListGroupHeader(nil, counts["__ungrouped__"] or 0))
     appendGroupRows(nil)
   elseif #results == 0 and not loading and not scanRequested then
-    table.insert(listChildren, ui.label({ text = "No apps found", color = "on_surface/0.6", fontSize = 13 }))
+    if SearchScope.scope == "cmd" then
+      table.insert(listChildren, ui.label({ text = "Type a command after > to run it", color = "on_surface/0.6", fontSize = 13 }))
+    else
+      table.insert(listChildren, ui.label({ text = "No apps found", color = "on_surface/0.6", fontSize = 13 }))
+    end
+  elseif #results == 1 and results[1].kind == "cmdrun" then
+    local cmd = results[1]
+    table.insert(listChildren, ui.button({ key = "cmdrun", text = "Run: " .. tostring(cmd.cmd or ""), variant = "ghost", contentAlign = "start", tooltip = tostring(cmd.cmd or ""), onClick = function() launchApp(cmd) end }))
   else
     for i, app in ipairs(results) do
       local g = groupByApp[app.id]
@@ -4343,41 +4400,39 @@ function render()
   do
     local actionLabels = {}
     for _, def in ipairs(ActionTiles.defs) do table.insert(actionLabels, def.label) end
-    -- The edit toggle lives in the column footer now; the header is just
-    -- a title in both modes.
-    local editorChildren = {
-      ui.label({ text = editorDraft.open and "Edit tiles" or "Control", fontSize = 28, fontWeight = "light" }),
-    }
+    -- No column title: the footer holds the edit toggle, and the column
+    -- body is right-aligned.
+    local editorChildren = {}
     if editorDraft.open then
-      table.insert(editorChildren, ui.label({ text = "Add tiles", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7" }))
-      table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
-        ui.button({ text = "+ Folder", variant = "ghost", onClick = function() addFolder() end }),
-        ui.button({ text = "+ Sep row", variant = "ghost", onClick = function() addSeparatorRow() end }),
+      table.insert(editorChildren, ui.label({ text = "Add tiles", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7", textAlign = "end" }))
+      table.insert(editorChildren, ui.row({ gap = 6, align = "center", justify = "end" }, {
+        ui.button({ text = "+ Folder", variant = "ghost", contentAlign = "end", onClick = function() addFolder() end }),
+        ui.button({ text = "+ Sep row", variant = "ghost", contentAlign = "end", onClick = function() addSeparatorRow() end }),
       }))
-      table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
+      table.insert(editorChildren, ui.row({ gap = 6, align = "center", justify = "end" }, {
         ui.select({ key = "new-action", options = actionLabels, selectedIndex = editorDraft.actionIdx, controlSize = "sm", onChange = function(value)
           editorDraft.actionIdx = tonumber(value) or 0
           render()
         end }),
-        ui.button({ text = "+ Action", variant = "ghost", onClick = function()
+        ui.button({ text = "+ Action", variant = "ghost", contentAlign = "end", onClick = function()
           local def = ActionTiles.defs[editorDraft.actionIdx + 1]
           if def then addActionTile(def.id) end
         end }),
       }))
       table.insert(editorChildren, ui.input({ key = "newcmd-label", value = editorDraft.cmdLabel, placeholder = "Command label", onChange = function(v) editorDraft.cmdLabel = tostring(v or "") end }))
       table.insert(editorChildren, ui.input({ key = "newcmd-text", value = editorDraft.cmdText, placeholder = "Command or URL", onChange = function(v) editorDraft.cmdText = tostring(v or "") end }))
-      table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
-        ui.button({ text = "+ Command", variant = "ghost", onClick = function()
+      table.insert(editorChildren, ui.row({ gap = 6, align = "center", justify = "end" }, {
+        ui.button({ text = "+ Command", variant = "ghost", contentAlign = "end", onClick = function()
           addCmdTile(editorDraft.cmdLabel, editorDraft.cmdText)
           editorDraft.cmdLabel = ""
           editorDraft.cmdText = ""
         end }),
       }))
-      table.insert(editorChildren, ui.label({ text = "Drag apps from the list to add them as tiles.", fontSize = 10, color = "on_surface/0.5" }))
+      table.insert(editorChildren, ui.label({ text = "Drag apps from the list to add them as tiles.", fontSize = 10, color = "on_surface/0.5", textAlign = "end" }))
       -- User-panel buttons: any action kind, or a custom command/URL
       -- button, for the third column's Actions section.
       table.insert(editorChildren, ui.separator({ thickness = 1, color = "outline_variant/0.4" }))
-      table.insert(editorChildren, ui.label({ text = "Panel buttons", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7" }))
+      table.insert(editorChildren, ui.label({ text = "Panel buttons", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7", textAlign = "end" }))
       for i, b in ipairs(panelButtons) do
         local blabel = ""
         if type(b) == "table" and b.kind == "cmd" then
@@ -4388,25 +4443,25 @@ function render()
           blabel = def and def.label or tostring(aid or "Button")
         end
         table.insert(editorChildren, ui.row({ key = "panelbtn-row-" .. tostring(i), gap = 4, align = "center" }, {
-          ui.button({ key = "panelbtn-name-" .. tostring(i), text = blabel, variant = "ghost", contentAlign = "start", flexGrow = 1, enabled = false }),
+          ui.button({ key = "panelbtn-name-" .. tostring(i), text = blabel, variant = "ghost", contentAlign = "end", flexGrow = 1, enabled = false }),
           ui.button({ key = "panelbtn-del-" .. tostring(i), text = "X", variant = "ghost", tooltip = "Remove button", onClick = function()
             removePanelButton(i)
           end }),
         }))
       end
-      table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
+      table.insert(editorChildren, ui.row({ gap = 6, align = "center", justify = "end" }, {
         ui.select({ key = "new-panel-action", options = actionLabels, selectedIndex = editorDraft.panelActionIdx, controlSize = "sm", onChange = function(value)
           editorDraft.panelActionIdx = tonumber(value) or 0
           render()
         end }),
-        ui.button({ text = "+ Add action", variant = "ghost", onClick = function()
+        ui.button({ text = "+ Add action", variant = "ghost", contentAlign = "end", onClick = function()
           local def = ActionTiles.defs[editorDraft.panelActionIdx + 1]
           if def then addPanelAction(def.id) end
         end }),
       }))
       table.insert(editorChildren, ui.input({ key = "newpanelcmd-label", value = editorDraft.panelCmdLabel, placeholder = "Button label", onChange = function(v) editorDraft.panelCmdLabel = tostring(v or "") end }))
       table.insert(editorChildren, ui.input({ key = "newpanelcmd-text", value = editorDraft.panelCmdText, placeholder = "Command or URL", onChange = function(v) editorDraft.panelCmdText = tostring(v or "") end }))
-      table.insert(editorChildren, ui.button({ text = "+ Add command", variant = "ghost", onClick = function()
+      table.insert(editorChildren, ui.button({ text = "+ Add command", variant = "ghost", contentAlign = "end", onClick = function()
         addPanelCmd(editorDraft.panelCmdLabel, editorDraft.panelCmdText)
       end }))
     if selectedCell >= 1 and selectedCell <= totalCells() then
@@ -4414,23 +4469,23 @@ function render()
       if type(sv) == "table" and not isSkipCell(sv) then
         local kindTitle = ({ app = "App tile", folder = "Folder", separator = "Separator", action = "Action tile", cmd = "Command tile" })[sv.kind] or "Tile"
         table.insert(editorChildren, ui.separator({ thickness = 1, color = "outline_variant/0.4" }))
-        table.insert(editorChildren, ui.label({ text = kindTitle, fontSize = 12, fontWeight = "bold", color = "on_surface/0.7" }))
-        table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
+        table.insert(editorChildren, ui.label({ text = kindTitle, fontSize = 12, fontWeight = "bold", color = "on_surface/0.7", textAlign = "end" }))
+        table.insert(editorChildren, ui.row({ gap = 6, align = "center", justify = "end" }, {
           ui.input({ key = "rename-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.label or "", placeholder = "Name", flexGrow = 1, onChange = "onTileRenameChange" }),
-          ui.button({ text = "Rename", variant = "ghost", onClick = function() renameSelectedCell() end }),
+          ui.button({ text = "Rename", variant = "ghost", contentAlign = "end", onClick = function() renameSelectedCell() end }),
         }))
         if isSizedTile(sv) then
-          table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
-            ui.button({ text = "S", variant = "ghost", tooltip = "Small 1x1", onClick = function() setSelectedCellSize("small") end }),
-            ui.button({ text = "W", variant = "ghost", tooltip = "Wide 2x1", onClick = function() setSelectedCellSize("wide") end }),
-            ui.button({ text = "L", variant = "ghost", tooltip = "Large 2x2", onClick = function() setSelectedCellSize("large") end }),
+          table.insert(editorChildren, ui.row({ gap = 6, align = "center", justify = "end" }, {
+            ui.button({ text = "S", variant = "ghost", contentAlign = "end", tooltip = "Small 1x1", onClick = function() setSelectedCellSize("small") end }),
+            ui.button({ text = "W", variant = "ghost", contentAlign = "end", tooltip = "Wide 2x1", onClick = function() setSelectedCellSize("wide") end }),
+            ui.button({ text = "L", variant = "ghost", contentAlign = "end", tooltip = "Large 2x2", onClick = function() setSelectedCellSize("large") end }),
           }))
         end
         if sv.kind == "folder" then
-          table.insert(editorChildren, ui.button({ text = "Open folder", variant = "ghost", onClick = function() openFolderAt(selectedCell) end }))
+          table.insert(editorChildren, ui.button({ text = "Open folder", variant = "ghost", contentAlign = "end", onClick = function() openFolderAt(selectedCell) end }))
         end
         if sv.kind == "separator" then
-          table.insert(editorChildren, ui.button({ text = "Add row to section", variant = "ghost", onClick = function()
+          table.insert(editorChildren, ui.button({ text = "Add row to section", variant = "ghost", contentAlign = "end", onClick = function()
             local _, secEnd = sectionBoundsForSeparator(selectedCell)
             insertRowsAt(secEnd, 1)
             pcall(function() saveGrid() end)
@@ -4439,12 +4494,12 @@ function render()
         end
         if sv.kind == "app" then
           local p = appPath({ id = sv.id }) or tostring(sv.id)
-          table.insert(editorChildren, ui.label({ text = p, fontSize = 10, color = "on_surface/0.6", maxLines = 2 }))
+          table.insert(editorChildren, ui.label({ text = p, fontSize = 10, color = "on_surface/0.6", maxLines = 2, textAlign = "end" }))
           table.insert(editorChildren, ui.input({ key = "icon-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.icon or "", placeholder = "Icon path (optional)", onChange = "onTileIconChange" }))
           table.insert(editorChildren, ui.input({ key = "args-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.args or "", placeholder = "Launch args", onChange = "onTileArgsChange" }))
-          table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
-            ui.button({ text = "Apply", variant = "ghost", onClick = function() applySelectedIconArgs() end }),
-            ui.button({ text = "Open location", variant = "ghost", onClick = function() openSelectedLocation() end }),
+          table.insert(editorChildren, ui.row({ gap = 6, align = "center", justify = "end" }, {
+            ui.button({ text = "Apply", variant = "ghost", contentAlign = "end", onClick = function() applySelectedIconArgs() end }),
+            ui.button({ text = "Open location", variant = "ghost", contentAlign = "end", onClick = function() openSelectedLocation() end }),
           }))
         end
         if sv.kind == "action" then
@@ -4453,7 +4508,7 @@ function render()
             if def.id == sv.action then curIdx = i - 1; break end
           end
           table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
-            ui.label({ text = "Action", fontSize = 11, color = "on_surface/0.7" }),
+            ui.label({ text = "Action", fontSize = 11, color = "on_surface/0.7", textAlign = "end" }),
             ui.select({ key = "tile-action-" .. tostring(selectedCell), options = actionLabels, selectedIndex = curIdx, flexGrow = 1, controlSize = "sm", onChange = function(value)
               local def = ActionTiles.defs[(tonumber(value) or 0) + 1]
               if def then
@@ -4466,7 +4521,7 @@ function render()
         end
         if sv.kind == "cmd" then
           table.insert(editorChildren, ui.input({ key = "cmd-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = editCmdText, placeholder = "Command or URL", onChange = function(v) editCmdText = tostring(v or "") end }))
-          table.insert(editorChildren, ui.button({ text = "Apply command", variant = "ghost", onClick = function()
+          table.insert(editorChildren, ui.button({ text = "Apply command", variant = "ghost", contentAlign = "end", onClick = function()
             local c = trim(editCmdText)
             if c == "" then
               pcall(function() noctalia.notify("Metro", "Enter a command or URL") end)
@@ -4479,70 +4534,58 @@ function render()
         end
         if sv.kind == "action" or sv.kind == "cmd" then
           table.insert(editorChildren, ui.input({ key = "tileicon-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.icon or "", placeholder = "Icon path (optional)", onChange = "onTileIconChange" }))
-          table.insert(editorChildren, ui.button({ text = "Apply icon", variant = "ghost", onClick = function()
+          table.insert(editorChildren, ui.button({ text = "Apply icon", variant = "ghost", contentAlign = "end", onClick = function()
             sv.icon = trim(editIconText)
             pcall(function() saveGrid() end)
             render()
           end }))
         end
-        table.insert(editorChildren, ui.button({ text = "Remove tile", variant = "ghost", onClick = function() removeSelectedCell() end }))
+        table.insert(editorChildren, ui.button({ text = "Remove tile", variant = "ghost", contentAlign = "end", onClick = function() removeSelectedCell() end }))
       end
     end
     else
       -- User panel: identity header (avatar, display name, user@host,
       -- uptime) over grouped session actions, Windows Start style.
       local me = metroUserInfo()
-      table.insert(editorChildren, ui.row({ gap = 10, align = "center" }, {
+      table.insert(editorChildren, ui.row({ gap = 10, align = "center", justify = "end" }, {
         me.avatar and ui.image({ path = me.avatar, width = 52, height = 52, radius = 26, fit = "cover" })
           or ui.glyph({ name = "user", size = 40, color = "primary" }),
         ui.column({ gap = 2, flexGrow = 1 }, {
-          ui.label({ text = me.name ~= "" and me.name or "User", fontSize = 16, fontWeight = "bold", maxLines = 1 }),
-          ui.label({ text = (me.user ~= "" and me.user or "") .. ((me.user ~= "" and me.host ~= "") and ("@" .. me.host) or ""), fontSize = 11, color = "on_surface/0.6", maxLines = 1 }),
-          ui.label({ text = me.uptime ~= "" and ("Up " .. me.uptime) or "", fontSize = 11, color = "on_surface/0.6", maxLines = 1 }),
+          ui.label({ text = me.name ~= "" and me.name or "User", fontSize = 16, fontWeight = "bold", maxLines = 1, textAlign = "end" }),
+          ui.label({ text = (me.user ~= "" and me.user or "") .. ((me.user ~= "" and me.host ~= "") and ("@" .. me.host) or ""), fontSize = 11, color = "on_surface/0.6", maxLines = 1, textAlign = "end" }),
+          ui.label({ text = me.uptime ~= "" and ("Up " .. me.uptime) or "", fontSize = 11, color = "on_surface/0.6", maxLines = 1, textAlign = "end" }),
         }),
       }))
       ccPanelButtons(editorChildren)
-      -- Library: the old footer contents (count, hidden toggle, scan
-      -- foldout, duplicates, places) live here now that the footer is gone.
-      table.insert(editorChildren, ui.label({ text = "Library", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7" }))
-      table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
-        ui.label({ key = "apps-count", text = tostring(#apps) .. " apps", fontSize = 10, color = "on_surface/0.5", flexGrow = 1 }),
-        ui.button({ key = "toggle-hidden", glyph = showHidden and "eye-off" or "eye", variant = "ghost", glyphSize = 16, tooltip = showHidden and "Hide hidden" or "Show hidden", onClick = function() toggleShowHidden() end }),
-      }))
-      table.insert(editorChildren, ui.button({ key = "scan-toggle", glyph = scanFoldoutOpen and "chevron-right" or "chevron-left", text = "Scan", variant = "ghost", glyphSize = 14, contentAlign = "start", tooltip = "Scan options", onClick = function() scanFoldoutOpen = not scanFoldoutOpen; render() end }))
-      if scanFoldoutOpen then
-        table.insert(editorChildren, ui.button({ key = "scan-apps", text = scanAppsText, variant = "ghost", contentAlign = "start", enabled = cooldownLeft <= 0, tooltip = "Rescan apps", onClick = "rescanApps" }))
-        if detectGameLauncher() then
-          table.insert(editorChildren, ui.button({ key = "scan-games", text = scanGamesText, variant = "ghost", contentAlign = "start", enabled = gameCooldownLeft <= 0 and not gameScanRequested and not scanRequested, tooltip = "Scan games via Game Launcher", onClick = function() onScanGamesClick() end }))
-        end
-      end
-      table.insert(editorChildren, ui.button({ key = "remove-duplicates", text = dupeText, variant = "ghost", contentAlign = "start", tooltip = "Hide duplicate entries, preferring Steam games", onClick = function() removeDuplicates() end }))
+      -- Library: places only. Count, hidden toggle, duplicates and scan
+      -- live in the column footer.
+      table.insert(editorChildren, ui.label({ text = "Library", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7", textAlign = "end" }))
       -- Places live inline in the third column now (no dropdown/overlay).
       -- Built-in XDG places are fixed; custom shortcuts can be
       -- added/removed in Edit mode (persisted in places.json).
-      table.insert(editorChildren, ui.label({ key = "places-title", text = "Places", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7" }))
+      table.insert(editorChildren, ui.label({ key = "places-title", text = "Places", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7", textAlign = "end" }))
       do
         local allPlaces = allPlacesList()
         for _, place in ipairs(allPlaces) do
           local p = place
           if placesEditing and p.customIndex then
             table.insert(editorChildren, ui.row({ key = "place-row-" .. tostring(p.customIndex), gap = 4, align = "center" }, {
-              ui.button({ key = "place-open-" .. tostring(p.customIndex), text = p.label, variant = "ghost", glyph = "folder", contentAlign = "start", flexGrow = 1, enabled = false, tooltip = p.path }),
+              ui.button({ key = "place-open-" .. tostring(p.customIndex), text = p.label, variant = "ghost", glyph = "folder", contentAlign = "end", flexGrow = 1, enabled = false, tooltip = p.path }),
               ui.button({ key = "place-remove-" .. tostring(p.customIndex), text = "X", variant = "ghost", tooltip = "Remove shortcut", onClick = function()
                 removeCustomPlace(p.customIndex)
                 render()
               end }),
             }))
           else
-            table.insert(editorChildren, ui.button({ key = "place-" .. (p.customIndex and ("c" .. tostring(p.customIndex)) or p.label), text = p.label, variant = "ghost", glyph = "folder", contentAlign = "start", enabled = not placesEditing, tooltip = p.path, onClick = function() openPlace(p.path) end }))
+            table.insert(editorChildren, ui.button({ key = "place-" .. (p.customIndex and ("c" .. tostring(p.customIndex)) or p.label), text = p.label, variant = "ghost", glyph = "folder", contentAlign = "end", enabled = not placesEditing, tooltip = p.path, onClick = function() openPlace(p.path) end }))
           end
         end
         if placesEditing then
           if placesAdding then
             table.insert(editorChildren, ui.input({ key = "place-label-" .. tostring(placeDraftSeq), value = placeDraftLabel, placeholder = "Name (optional)", flexGrow = 1, height = 32, focus = true, onChange = function(v) placeDraftLabel = tostring(v or "") end }))
             table.insert(editorChildren, ui.input({ key = "place-path-" .. tostring(placeDraftSeq), value = placeDraftPath, placeholder = "Folder path (e.g. ~/Projects)", flexGrow = 1, height = 32, onChange = function(v) placeDraftPath = tostring(v or "") end }))
-            table.insert(editorChildren, ui.row({ key = "place-add-actions", gap = 6, align = "center" }, {
-              ui.button({ key = "place-save", text = "Save", variant = "primary", flexGrow = 1, onClick = function()
+            table.insert(editorChildren, ui.row({ key = "place-add-actions", gap = 6, align = "center", justify = "end" }, {
+              ui.button({ key = "place-save", text = "Save", variant = "primary", onClick = function()
                 if addCustomPlace(placeDraftLabel, placeDraftPath) then
                   placesAdding = false
                   placeDraftLabel = ""
@@ -4560,8 +4603,8 @@ function render()
               end }),
             }))
           else
-            table.insert(editorChildren, ui.row({ key = "places-edit-row", gap = 6, align = "center" }, {
-              ui.button({ key = "place-add-btn", text = "+ Add shortcut", variant = "ghost", contentAlign = "start", flexGrow = 1, onClick = function()
+            table.insert(editorChildren, ui.row({ key = "places-edit-row", gap = 6, align = "center", justify = "end" }, {
+              ui.button({ key = "place-add-btn", text = "+ Add shortcut", variant = "ghost", contentAlign = "end", onClick = function()
                 placesAdding = true
                 placeDraftSeq = placeDraftSeq + 1
                 render()
@@ -4573,25 +4616,40 @@ function render()
             }))
           end
         else
-          table.insert(editorChildren, ui.button({ key = "place-edit-btn", text = "Edit", variant = "ghost", glyph = "pencil", contentAlign = "start", onClick = function()
+          table.insert(editorChildren, ui.button({ key = "place-edit-btn", text = "Edit", variant = "ghost", glyph = "pencil", contentAlign = "end", onClick = function()
             placesEditing = true
             render()
           end }))
         end
       end
     end
-    -- Column-local footer: edit toggle plus power menu + settings icon
-    -- buttons, always visible in both user-panel and editor modes.
+    -- Column-local footer: app count, hidden toggle and duplicates, the
+    -- scan toggle (foldout opens above it) next to the edit toggle, and
+    -- settings and power buttons — all right-aligned, always visible in
+    -- both modes.
+    local footerChildren = {
+      ui.separator({ thickness = 1, color = "outline_variant/0.4", spacing = 4 }),
+      ui.row({ gap = 6, align = "center", justify = "end" }, {
+        ui.label({ key = "apps-count", text = tostring(#apps) .. " apps", fontSize = 10, color = "on_surface/0.5", textAlign = "end" }),
+        ui.button({ key = "toggle-hidden", glyph = showHidden and "eye-off" or "eye", variant = "ghost", glyphSize = 16, tooltip = showHidden and "Hide hidden" or "Show hidden", onClick = function() toggleShowHidden() end }),
+        ui.button({ key = "remove-duplicates", text = dupeText, variant = "ghost", contentAlign = "end", tooltip = "Hide duplicate entries, preferring Steam games", onClick = function() removeDuplicates() end }),
+      }),
+    }
+    if scanFoldoutOpen then
+      table.insert(footerChildren, ui.button({ key = "scan-apps", text = scanAppsText, variant = "ghost", contentAlign = "end", enabled = cooldownLeft <= 0, tooltip = "Rescan apps", onClick = "rescanApps" }))
+      if detectGameLauncher() then
+        table.insert(footerChildren, ui.button({ key = "scan-games", text = scanGamesText, variant = "ghost", contentAlign = "end", enabled = gameCooldownLeft <= 0 and not gameScanRequested and not scanRequested, tooltip = "Scan games via Game Launcher", onClick = function() onScanGamesClick() end }))
+      end
+    end
+    table.insert(footerChildren, ui.row({ gap = 8, align = "center", justify = "end", paddingV = 4 }, {
+      ui.button({ key = "scan-toggle", glyph = scanFoldoutOpen and "chevron-right" or "chevron-left", text = "Scan", variant = "ghost", glyphSize = 14, contentAlign = "end", tooltip = "Scan options", onClick = function() scanFoldoutOpen = not scanFoldoutOpen; render() end }),
+      ui.button({ key = "footer-edit", glyph = "pencil", variant = "ghost", tooltip = editorDraft.open and "Done editing" or "Edit tiles", onClick = function() editorDraft.open = not editorDraft.open; render() end }),
+      ui.button({ key = "settings", glyph = "settings", variant = "ghost", tooltip = "Settings", onClick = function() panel.close(); pcall(function() noctalia.runAsync({"noctalia","msg","settings-open"}) end) end }),
+      ui.button({ key = "power", glyph = "power", variant = "ghost", tooltip = "Power", onClick = function() pcall(function() noctalia.togglePanel("session") end); panel.close() end }),
+    }))
     editor = ui.column({ key = "tile-editor", gap = 0, width = 300, padding = 14 }, {
       ui.scroll({ key = "tile-editor-scroll", flexGrow = 1 }, { ui.column({ gap = 10 }, editorChildren) }),
-      ui.separator({ thickness = 1, color = "outline_variant/0.4", spacing = 4 }),
-      ui.row({ gap = 8, align = "center", justify = "space_between", paddingV = 4 }, {
-        ui.button({ key = "footer-edit", glyph = "pencil", variant = "ghost", tooltip = editorDraft.open and "Done editing" or "Edit tiles", onClick = function() editorDraft.open = not editorDraft.open; render() end }),
-        ui.row({ gap = 8, align = "center" }, {
-          ui.button({ key = "settings", glyph = "settings", variant = "ghost", tooltip = "Settings", onClick = function() panel.close(); pcall(function() noctalia.runAsync({"noctalia","msg","settings-open"}) end) end }),
-          ui.button({ key = "power", glyph = "power", variant = "ghost", tooltip = "Power", onClick = function() pcall(function() noctalia.togglePanel("session") end); panel.close() end }),
-        }),
-      }),
+      ui.column({ key = "tile-editor-footer", gap = 2 }, footerChildren),
     })
   end
 

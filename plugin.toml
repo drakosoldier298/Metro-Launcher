@@ -47,6 +47,13 @@ max = 30
 step = 1
 
 [[setting]]
+key = "show_recent_added"
+type = "bool"
+label_key = "settings.show_recent_added.label"
+description_key = "settings.show_recent_added.description"
+default = true
+
+[[setting]]
 key = "panel_opacity"
 type = "int"
 label_key = "settings.panel_opacity.label"

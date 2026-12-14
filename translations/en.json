@@ -16,6 +16,10 @@
       "label": "Max recently added",
       "description": "Maximum apps shown in Recently added at the top of the list. 0 hides the section."
     },
+    "show_recent_added": {
+      "label": "Show recently added",
+      "description": "Show the Recently added section at the top of the list."
+    },
     "list_action_size": {
       "label": "List action button size",
       "description": "Size (px) of the small Hide/Edit buttons in the app list and the tile menu buttons."
