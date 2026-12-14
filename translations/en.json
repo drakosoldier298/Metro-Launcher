@@ -27,6 +27,10 @@
       "label": "Bar label",
       "description": "Optional text next to the icon."
     },
+    "panel_opacity": {
+      "label": "Panel opacity",
+      "description": "Opacity of tile and card backgrounds as a percentage. 100 is unchanged; lower makes them more translucent (text stays opaque). For a translucent panel frame, also set Settings > Panels transparency to Soft or Glass."
+    },
     "compact_tiles": {
       "label": "Compact tiles",
       "description": "80%-size tiles (96x88) in 5 columns so more fit on screen. Switching this repacks your existing layout into the matching column count."

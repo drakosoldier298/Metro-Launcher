@@ -24,8 +24,22 @@ local listGroupSeq = 0
 local dupeLosersCache = nil
 local dedupeNameCache = {}
 local showHidden = false
+-- User-panel buttons: configurable action/command buttons rendered in the
+-- third column ("Actions" section). Persisted in grid.json. Globals (not
+-- locals) to stay under the chunk local limit.
+panelButtons = { { kind = "action", action = "lock" }, { kind = "action", action = "logout" } }
+-- Built-in XDG places never change at runtime; cache them so every render
+-- skips the getenv/table rebuild.
+builtinPlacesCache = nil
+-- Identity header (passwd/hostname/uptime/avatar) is file I/O per render;
+-- cache it per open session (refreshed in onOpen).
+metroUserCache = nil
+-- While a native context menu is open, hover tooltips on the button that
+-- opened it would paint over the menu (same pointer position), so the
+-- menu openers suppress them with a re-render first, then restore the
+-- flag so the next render brings them back.
+local suppressTooltips = false
 local scanFoldoutOpen = false
-local placesOpen = false
 local placesEditing = false
 local placesAdding = false
 local placeDraftLabel = ""
@@ -36,6 +50,11 @@ local recentlyAddedCollapsed = false
 local letterRevealKey = ""
 local userDirsCache = nil
 local listActionSize = 24
+local panelOpacityFactor = 1.0
+
+local function fillToken(base, alpha)
+  return base .. "/" .. string.format("%.2f", alpha * panelOpacityFactor)
+end
 
 local pending = {}
 local pendingIndex = 1
@@ -58,6 +77,8 @@ local lastClickFolderMs = 0
 local renameText = ""
 local editIconText = ""
 local editArgsText = ""
+local editCmdText = ""
+local editorDraft = { cmdLabel = "", cmdText = "", actionIdx = 0, open = false, panelActionIdx = 0, panelCmdLabel = "", panelCmdText = "" }
 local arrangeMode = false
 local lastClickCell = 0
 local lastClickMs = 0
@@ -104,6 +125,29 @@ end
 
 local function isSkipCell(v)
   return type(v) == "table" and (v.kind == "wide_skip" or v.kind == "large_skip")
+end
+
+-- Tiles that occupy sized grid cells and participate in move/swap/resize:
+-- apps, folders, action tiles, and command tiles (not separators/skips).
+function isSizedTile(v)
+  return type(v) == "table" and (v.kind == "app" or v.kind == "folder" or v.kind == "action" or v.kind == "cmd")
+end
+
+-- Fixed action-tile definitions: id, default label, glyph. One table to
+-- stay under the per-chunk local limit.
+local ActionTiles = { defs = {
+  { id = "lock", label = "Lock", glyph = "lock" },
+  { id = "suspend", label = "Suspend", glyph = "moon" },
+  { id = "logout", label = "Log out", glyph = "logout" },
+  { id = "reboot", label = "Reboot", glyph = "refresh" },
+  { id = "shutdown", label = "Shut down", glyph = "power" },
+  { id = "settings", label = "Settings", glyph = "settings" },
+} }
+function ActionTiles.def(actionId)
+  for _, def in ipairs(ActionTiles.defs) do
+    if def.id == tostring(actionId or "") then return def end
+  end
+  return nil
 end
 
 local function tileDimsFor(size)
@@ -519,6 +563,31 @@ local function ensureCells()
   for i = n + 1, #cells do cells[i] = nil end
 end
 
+local placeLabelFromPath
+-- Validate user-panel buttons loaded from grid.json: action entries need a
+-- known action id, cmd entries a non-empty command. Anything else falls
+-- back to the Lock + Log out default.
+local function normalizePanelButtons(raw)
+  local fallback = { { kind = "action", action = "lock" }, { kind = "action", action = "logout" } }
+  if type(raw) ~= "table" then return fallback end
+  local out = {}
+  for _, b in ipairs(raw) do
+    if type(b) == "string" then
+      if ActionTiles.def(b) then table.insert(out, { kind = "action", action = tostring(b) }) end
+    elseif type(b) == "table" then
+      if b.kind == "action" and ActionTiles.def(b.action) then
+        table.insert(out, { kind = "action", action = tostring(b.action) })
+      elseif b.kind == "cmd" and type(b.cmd) == "string" and trim(b.cmd) ~= "" then
+        local label = trim(tostring(b.label or ""))
+        if label == "" then label = placeLabelFromPath(trim(b.cmd)) end
+        table.insert(out, { kind = "cmd", label = label, cmd = trim(b.cmd) })
+      end
+    end
+    if #out >= 20 then break end
+  end
+  if #out == 0 then return fallback end
+  return out
+end
 local function normalizeCell(t)
   if type(t) ~= "table" then return false end
   local kind = t.kind or "app"
@@ -537,6 +606,19 @@ local function normalizeCell(t)
     end
     return { kind = "folder", label = tostring(t.label or "New folder"), size = tileSizeOf(t.size), items = items }
   end
+  if kind == "action" then
+    if not ActionTiles.def(t.action) then return false end
+    local def = ActionTiles.def(t.action)
+    local label = tostring(t.label or "")
+    if label == "" then label = def.label end
+    return { kind = "action", action = def.id, label = label, size = tileSizeOf(t.size), icon = tostring(t.icon or "") }
+  end
+  if kind == "cmd" then
+    if type(t.cmd) ~= "string" or trim(t.cmd) == "" then return false end
+    local label = tostring(t.label or "")
+    if label == "" then label = placeLabelFromPath(trim(t.cmd)) end
+    return { kind = "cmd", label = label, cmd = trim(t.cmd), size = tileSizeOf(t.size), icon = tostring(t.icon or "") }
+  end
   if kind ~= "app" then return false end
   if type(t.id) ~= "string" or t.id == "" then return false end
   local size = tileSizeOf(t.size)
@@ -546,7 +628,7 @@ end
 local function saveGrid()
   local path = gridPath()
   if not path then return end
-  local out = { version = 2, cols = gridCols, rows = gridRows, compact = compactTiles, cells = {} }
+  local out = { version = 2, cols = gridCols, rows = gridRows, compact = compactTiles, cells = {}, panelButtons = panelButtons }
   for i = 1, totalCells() do
     local v = cells[i]
     if type(v) == "table" then out.cells[i] = v else out.cells[i] = false end
@@ -576,6 +658,7 @@ local function loadGrid()
           cells[i] = normalizeCell(data.cells[i])
         end
         ensureCells()
+        panelButtons = normalizePanelButtons(data.panelButtons)
         -- Compact mode defines its column count (5); leaving compact
         -- mode migrates back to 4 only on the toggle itself, so custom
         -- initial column counts from tile_columns are preserved.
@@ -643,31 +726,75 @@ local function loadGrid()
   pcall(function() saveGrid() end)
 end
 
-local function parseDesktop(content, desktopId)
+local function parseDesktop(content, desktopId, dir)
   local inDesktop = false
+  local d = tostring(dir or "")
+  local source = "desktop"
+  if string.find(d, "flatpak", 1, true) then source = "flatpak"
+  elseif string.find(d, "snapd", 1, true) then source = "snap" end
   local name, generic, exec, nodisplay, hidden = nil, nil, nil, false, false
+  local actionsLine = nil
+  local actionSections = {}
+  local actionOrder = {}
+  local currentAction = nil
   for _, line in ipairs(splitLines(content)) do
     line = trim(line)
-    if line == "[Desktop Entry]" then inDesktop = true
-    elseif string.match(line, "^%[") then
-      if inDesktop then break end
-      inDesktop = false
-    elseif inDesktop and line ~= "" and not string.match(line, "^#") then
+    if string.match(line, "^%[.+%]$") then
+      local section = string.sub(line, 2, -2)
+      if section == "Desktop Entry" then
+        inDesktop = true
+        currentAction = nil
+      elseif string.sub(section, 1, 15) == "Desktop Action " then
+        inDesktop = false
+        local aid = trim(string.sub(section, 16))
+        if aid ~= "" then
+          currentAction = aid
+          if not actionSections[aid] then
+            actionSections[aid] = {}
+            table.insert(actionOrder, aid)
+          end
+        else
+          currentAction = nil
+        end
+      else
+        inDesktop = false
+        currentAction = nil
+      end
+    elseif line ~= "" and not string.match(line, "^#") then
       local eq = string.find(line, "=", 1, true)
       if eq then
         local k = string.sub(line, 1, eq - 1)
         local v = trim(string.sub(line, eq + 1))
-        if k == "Name" and not name then name = v
-        elseif k == "GenericName" and not generic then generic = v
-        elseif k == "Exec" and not exec then exec = v
-        elseif k == "NoDisplay" then nodisplay = (lower(v) == "true")
-        elseif k == "Hidden" then hidden = (lower(v) == "true") end
+        if inDesktop then
+          if k == "Name" and not name then name = v
+          elseif k == "GenericName" and not generic then generic = v
+          elseif k == "Exec" and not exec then exec = v
+          elseif k == "Actions" and not actionsLine then actionsLine = v
+          elseif k == "NoDisplay" then nodisplay = (lower(v) == "true")
+          elseif k == "Hidden" then hidden = (lower(v) == "true") end
+        elseif currentAction then
+          local section = actionSections[currentAction]
+          if k == "Name" and not section.name then section.name = v
+          elseif k == "Exec" and not section.exec then section.exec = v end
+        end
       end
     end
   end
   if not name or name == "" or not exec or exec == "" then return nil end
   if nodisplay or hidden then return nil end
-  return { id = desktopId, name = name, generic = generic or "" }
+  local actions = {}
+  if actionsLine then
+    for rawAid in string.gmatch(actionsLine, "([^;]+)") do
+      local aid = trim(rawAid)
+      if aid ~= "" and #actions < 8 then
+        local section = actionSections[aid]
+        if section and section.name and section.name ~= "" and section.exec and section.exec ~= "" then
+          table.insert(actions, { id = aid, name = section.name, exec = section.exec })
+        end
+      end
+    end
+  end
+  return { id = desktopId, name = name, generic = generic or "", actions = actions, source = source }
 end
 
 local function buildPending()
@@ -701,6 +828,16 @@ local function loadCache()
   dupeLosersCache = nil
   pendingIndex = tonumber(data.pendingIndex) or 1
   buildPending()
+  -- One-time refresh: caches written before Desktop Actions were
+  -- collected carry no actions field on desktop entries. Rescan once
+  -- in the background to fill it in.
+  local needsActionScan = false
+  for _, a in ipairs(apps) do
+    if type(a) == "table" and type(a.id) == "string"
+      and not string.match(a.id, "^game:") and not string.match(a.id, "^appimage:")
+      and a.actions == nil then needsActionScan = true; break end
+  end
+  if needsActionScan then startBackgroundScan() end
   appsLoaded = true
   seen = {}
   for _, a in ipairs(apps) do
@@ -728,7 +865,7 @@ local function stepLoad(batch)
     if not seen[id] then
       local ok, content = pcall(function() return noctalia.readFile(item.dir .. "/" .. f) end)
       if ok and type(content) == "string" then
-        local ok2, app = pcall(function() return parseDesktop(content, id) end)
+        local ok2, app = pcall(function() return parseDesktop(content, id, item.dir) end)
         if ok2 and app then seen[id] = true; table.insert(apps, app) end
       end
     end
@@ -959,6 +1096,7 @@ end
 local iconDeadlineMs = 0
 local iconRenderSeq = 0
 local iconCutoffReached = false
+local iconSliceMs = 6
 local iconPathCache = {}
 local iconPathCacheDirty = false
 
@@ -1018,7 +1156,7 @@ local function iconFor(appId, size)
   -- The slice starts at the first miss of a section, not at render
   -- start, so a section that begins late in the render (the tile grid)
   -- still resolves some icons instead of being cut off every time.
-  if iconDeadlineMs == 0 then iconDeadlineMs = metroNowMs() + 6 end
+  if iconDeadlineMs == 0 then iconDeadlineMs = metroNowMs() + iconSliceMs end
   local now = metroNowMs()
   if now > 0 and iconDeadlineMs > 0 and now > iconDeadlineMs then
     iconCutoffReached = true
@@ -1038,7 +1176,64 @@ local function displayNameForCell(t)
   if t.kind == "separator" then return t.label or "Group" end
   if t.label and t.label ~= "" then return t.label end
   local a = appById(t.id)
-  return a and a.name or t.id
+  return a and a.name or t.id or ""
+end
+
+-- Search scope prefixes: a leading "name:" (or alias) restricts results,
+-- e.g. "game:portal" or "group:browsers". Unknown prefixes are treated
+-- as literal text so queries like "C++: primer" keep working. Grouped in
+-- one table to stay under the per-chunk local limit. The last render's
+-- scope is kept for the results label.
+local SearchScope = { scope = nil, arg = "" }
+function SearchScope.source(app)
+  if type(app.source) == "string" and app.source ~= "" then return app.source end
+  local id = tostring(app.id or "")
+  if string.match(id, "^game:") then return "game" end
+  if string.match(id, "^appimage:") then return "appimage" end
+  return "desktop"
+end
+function SearchScope.parse(q)
+  local prefix, rest = string.match(q, "^([A-Za-z]+):(.*)$")
+  if not prefix then return nil, "" end
+  local p = lower(prefix)
+  if p == "g" then p = "game"
+  elseif p == "img" then p = "appimage"
+  elseif p == "fp" then p = "flatpak"
+  elseif p == "native" then p = "desktop" end
+  if p ~= "game" and p ~= "appimage" and p ~= "flatpak" and p ~= "desktop"
+    and p ~= "group" and p ~= "tile" then
+    return nil, ""
+  end
+  return p, trim(rest or "")
+end
+function SearchScope.tiled()
+  local ids = {}
+  for i = 1, totalCells() do
+    local v = cells[i]
+    if type(v) == "table" then
+      if v.kind == "app" and type(v.id) == "string" then
+        ids[v.id] = true
+      elseif v.kind == "folder" and type(v.items) == "table" then
+        for _, it in ipairs(v.items) do
+          if type(it) == "table" and type(it.id) == "string" then ids[it.id] = true end
+        end
+      end
+    end
+  end
+  return ids
+end
+function SearchScope.inScope(app, scope, arg, tiled)
+  if scope == "game" or scope == "appimage" or scope == "flatpak" or scope == "desktop" then
+    return SearchScope.source(app) == scope
+  elseif scope == "group" then
+    local g = groupOfApp(app.id)
+    if not g then return false end
+    if arg == "" then return true end
+    return contains(g.name, arg)
+  elseif scope == "tile" then
+    return tiled[tostring(app.id or "")] == true
+  end
+  return true
 end
 
 local function filteredApps()
@@ -1046,13 +1241,29 @@ local function filteredApps()
   local maxResults = 10
   local ok, mr = pcall(function() return noctalia.getConfig("max_results") end)
   if ok and tonumber(mr) then maxResults = tonumber(mr) end
-  local limit = (q == "") and 120 or maxResults
+  local limit = maxResults
   if q == "" then
+    -- Browsing shows the whole visible library: measured well inside the
+    -- script CPU budget (row building is cheap; icon work stays sliced).
+    SearchScope.scope, SearchScope.arg = nil, ""
     local out = {}
     for _, a in ipairs(apps) do
       if showHidden or not isHiddenApp(a.id) then
         table.insert(out, a)
-        if #out >= limit then break end
+      end
+    end
+    return out
+  end
+  local scope, arg = SearchScope.parse(q)
+  SearchScope.scope, SearchScope.arg = scope, arg or ""
+  local tiled = nil
+  if scope == "tile" then tiled = SearchScope.tiled() end
+  if scope and arg == "" then
+    -- Bare prefix ("game:"): list everything in scope, like browsing.
+    local out = {}
+    for _, a in ipairs(apps) do
+      if (showHidden or not isHiddenApp(a.id)) and SearchScope.inScope(a, scope, arg, tiled) then
+        table.insert(out, a)
       end
     end
     return out
@@ -1060,21 +1271,22 @@ local function filteredApps()
   -- Rank name matches above id/generic matches so e.g. searching "steam"
   -- surfaces the Steam app itself instead of being flooded by every
   -- "Steam game" generic match within the result limit.
-  local lq = lower(q)
+  local matchText = scope and arg or q
+  local lq = lower(matchText)
   local scored = {}
   for idx, a in ipairs(apps) do
-    if showHidden or not isHiddenApp(a.id) then
+    if (showHidden or not isHiddenApp(a.id)) and (not scope or SearchScope.inScope(a, scope, arg, tiled)) then
       local nameL = lower(a.name or "")
       local score = nil
       if nameL == lq then
         score = 100
       elseif string.sub(nameL, 1, #lq) == lq then
         score = 80
-      elseif contains(a.name, q) then
+      elseif contains(a.name, matchText) then
         score = 60
-      elseif contains(a.id, q) then
+      elseif contains(a.id, matchText) then
         score = 40
-      elseif contains(a.generic, q) then
+      elseif contains(a.generic, matchText) then
         score = 20
       end
       if score then table.insert(scored, { app = a, score = score, idx = idx }) end
@@ -1187,6 +1399,28 @@ local function expandExecTokens(tokens, appName, iconName, desktopPath)
     end
   end
   return out
+end
+
+-- Build an argv vector for a desktop Exec= string (main Exec or a
+-- Desktop Action Exec), expanding %c/%i/%k and dropping %f/%F/%u/%U
+-- placeholders since no files/URLs are passed. Returns argv or nil.
+local function argvFromExec(app, execStr)
+  local tokens = splitArgs(execStr or "")
+  if not tokens or #tokens == 0 then return nil end
+  local path = appPath(app)
+  local iconName = nil
+  if path then
+    local _, _, iname = parseDesktopExec(path)
+    iconName = iname
+  end
+  local argv = expandExecTokens(tokens, app.name or app.generic or app.id, iconName, path)
+  if not argv or #argv == 0 then return nil end
+  -- Env assignments at the front of Exec= need `env` to take effect
+  -- when running argv directly (no shell).
+  if string.match(argv[1], "^[A-Za-z_][A-Za-z0-9_]*=") then
+    table.insert(argv, 1, "env")
+  end
+  return argv
 end
 
 -- Read Exec=/Terminal=/Icon= from a .desktop file.
@@ -1302,15 +1536,17 @@ local function userDirPath(key, fallbackName)
 end
 
 local function placesList()
+  if builtinPlacesCache then return builtinPlacesCache end
   local home = ""
   pcall(function() home = noctalia.getenv("HOME") or "" end)
-  return {
+  builtinPlacesCache = {
     { label = "Home", path = home },
     { label = "Documents", path = userDirPath("XDG_DOCUMENTS_DIR", "Documents") },
     { label = "Pictures", path = userDirPath("XDG_PICTURES_DIR", "Pictures") },
     { label = "Music", path = userDirPath("XDG_MUSIC_DIR", "Music") },
     { label = "Downloads", path = userDirPath("XDG_DOWNLOAD_DIR", "Downloads") },
   }
+  return builtinPlacesCache
 end
 
 local function placesFilePath()
@@ -1344,9 +1580,15 @@ local function normalizePlacePath(path)
   return p
 end
 
-local function placeLabelFromPath(path)
+placeLabelFromPath = function(path)
   local p = tostring(path or "")
   while #p > 1 and string.sub(p, -1) == "/" do p = string.sub(p, 1, -2) end
+  if not string.find(p, "/", 1, true) then
+    -- A bare command rather than a path: label with its last word.
+    local last = string.match(p, "(%S+)%s*$")
+    if last and last ~= "" then return last end
+    return "Folder"
+  end
   local label = string.match(p, "([^/]+)$")
   if not label or label == "" then return "Folder" end
   return label
@@ -1431,20 +1673,85 @@ local function allPlacesList()
   return out
 end
 
--- Native context menu for Places: a true floating overlay (no layout
--- impact). Only opens from a live pointer callback; callers fall back
--- to the inline menu when it returns false.
-local function openPlacesNativeMenu()
-  local items = {}
-  local all = allPlacesList()
-  for i, p in ipairs(all) do
-    table.insert(items, { id = p.path, label = p.label })
-    if i == 5 or i == #all then table.insert(items, { kind = "separator" }) end
+-- User-panel buttons section: renders every entry of panelButtons (any
+-- action kind, or a custom command/URL button). Keeps render() itself
+-- under the local limit.
+function ccPanelButtons(into)
+  table.insert(into, ui.label({ text = "Actions", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7" }))
+  for i, b in ipairs(panelButtons) do
+    if type(b) == "table" and b.kind == "cmd" then
+      local bb = b
+      table.insert(into, ui.button({ key = "panel-btn-" .. tostring(i), text = tostring(bb.label or bb.cmd or "Command"), variant = "ghost", contentAlign = "start", tooltip = tostring(bb.cmd or ""), onClick = function() runCmdTile(bb) end }))
+    else
+      local aid = (type(b) == "table") and b.action or b
+      local def = ActionTiles.def(aid)
+      if def then
+        local d = def
+        table.insert(into, ui.button({ key = "panel-btn-" .. tostring(i), text = d.label, variant = "ghost", glyph = d.glyph, contentAlign = "start", onClick = function()
+          runActionTile({ kind = "action", action = d.id })
+        end }))
+      end
+    end
   end
-  table.insert(items, { id = "__edit_places__", label = "Edit places…" })
-  local opened = false
-  pcall(function() opened = panel.openContextMenu({ items = items, onActivate = "onPlacesMenuAction" }) == true end)
-  return opened
+end
+
+-- User identity for the command-center user panel (mirrors the shell's
+-- own user card): display name from the passwd GECOS field, user@host,
+-- uptime from /proc/uptime, and the first existing avatar file.
+function metroUserInfo()
+  if metroUserCache then return metroUserCache end
+  local info = { name = "", user = "", host = "", uptime = "", avatar = nil }
+  local user = ""
+  pcall(function() user = noctalia.getenv("USER") or "" end)
+  if user == "" then
+    pcall(function() user = noctalia.getenv("LOGNAME") or "" end)
+  end
+  info.user = user
+  local display = user
+  pcall(function()
+    local passwd = noctalia.readFile("/etc/passwd")
+    if type(passwd) == "string" then
+      for line in string.gmatch(passwd, "[^\n]+") do
+        local name, gecos = string.match(line, "^([^:]+):[^:]*:[^:]*:[^:]*:([^:]*):")
+        if name == user and gecos and gecos ~= "" then
+          local first = string.match(gecos, "^([^,]+)")
+          if first and trim(first) ~= "" then display = trim(first) end
+          break
+        end
+      end
+    end
+  end)
+  if display == "" then display = "User" end
+  info.name = display
+  pcall(function()
+    local hostname = noctalia.readFile("/etc/hostname")
+    if type(hostname) == "string" then info.host = trim(hostname) end
+  end)
+  pcall(function()
+    local uptime = noctalia.readFile("/proc/uptime")
+    if type(uptime) == "string" then
+      local secs = tonumber(string.match(uptime, "^(%S+)")) or 0
+      local mins = math.floor(secs / 60)
+      if mins < 60 then
+        info.uptime = tostring(mins) .. (mins == 1 and " minute" or " minutes")
+      elseif mins < 1440 then
+        local h = math.floor(mins / 60)
+        info.uptime = tostring(h) .. (h == 1 and " hour " or " hours ") .. tostring(mins % 60) .. " minutes"
+      else
+        local d = math.floor(mins / 1440)
+        info.uptime = tostring(d) .. (d == 1 and " day " or " days ") .. tostring(math.floor((mins % 1440) / 60)) .. " hours"
+      end
+    end
+  end)
+  pcall(function()
+    local home = noctalia.getenv("HOME") or ""
+    local candidates = { home .. "/.face", home .. "/.face.icon", "/var/lib/AccountsService/icons/" .. user }
+    for _, path in ipairs(candidates) do
+      if path ~= "" and noctalia.fileExists(path) then info.avatar = path; break end
+    end
+  end)
+  metroUserCache = info
+  return info
 end
 
 local function openPlace(path)
@@ -1455,17 +1762,6 @@ local function openPlace(path)
   end
   pcall(function() noctalia.runAsync({ "xdg-open", path }) end)
   panel.close()
-end
-
-function onPlacesMenuAction(actionId, context)
-  if actionId == "__edit_places__" then
-    placesOpen = true
-    placesEditing = true
-    placesAdding = false
-    render()
-    return
-  end
-  openPlace(tostring(actionId or ""))
 end
 
 -- Launch an app. argsText is the tile's saved launch arguments (nil for
@@ -1530,6 +1826,75 @@ local function launchApp(app, argsText)
   panel.close()
 end
 
+-- Launch one of an app's Desktop Action entries (right-click jump-list
+-- actions from its .desktop file). Runs the action's Exec directly.
+local function launchDesktopAction(appId, actionId)
+  local app = appById(appId)
+  if not app then return end
+  local action = nil
+  if type(app.actions) == "table" then
+    for _, a in ipairs(app.actions) do
+      if type(a) == "table" and tostring(a.id) == tostring(actionId) then action = a; break end
+    end
+  end
+  if not action or not action.exec or action.exec == "" then
+    pcall(function() noctalia.notify("Metro", "Action not found") end)
+    return
+  end
+  local argv = argvFromExec({ id = app.id, name = app.name, generic = app.generic }, action.exec)
+  if argv and #argv > 0 then
+    pcall(function() noctalia.runAsync(argv) end)
+    panel.close()
+  else
+    pcall(function() noctalia.notify("Metro", "Could not launch action: " .. tostring(action.name or actionId)) end)
+  end
+end
+
+-- Run an action tile: session actions go over IPC, settings opens the
+-- plugin's settings page (fire-and-forget, like the settings button).
+function runActionTile(v)
+  if not v or v.kind ~= "action" then return end
+  local def = ActionTiles.def(v.action)
+  if not def then
+    pcall(function() noctalia.notify("Metro", "Unknown action tile") end)
+    return
+  end
+  if def.id == "settings" then
+    panel.close()
+    pcall(function() noctalia.runAsync({"noctalia", "msg", "settings-open"}) end)
+  else
+    panel.close()
+    pcall(function() noctalia.runAsync({"noctalia", "msg", "session", def.id}) end)
+  end
+end
+
+-- Run a command tile: URLs open in the browser, anything else runs as
+-- argv with no shell (same rules as tile launch args).
+function runCmdTile(v)
+  if not v or v.kind ~= "cmd" then return end
+  local cmd = trim(tostring(v.cmd or ""))
+  if cmd == "" then
+    pcall(function() noctalia.notify("Metro", "Empty command tile") end)
+    return
+  end
+  if string.match(cmd, "^https?://[%w%.%-%_%~%:%/%?%#%[%]%@%!%$%&%'%(%)%*%+%,%;%=]+$") then
+    pcall(function() noctalia.runAsync({"xdg-open", cmd}) end)
+    panel.close()
+    return
+  end
+  local argv = splitArgs(cmd)
+  if not argv or #argv == 0 then
+    pcall(function() noctalia.notify("Metro", "Could not parse command") end)
+    return
+  end
+  if string.match(argv[1], "^[A-Za-z_][A-Za-z0-9_]*=") then
+    table.insert(argv, 1, "env")
+  end
+  pcall(function() noctalia.runAsync(argv) end)
+  panel.close()
+end
+
+
 local function canPlaceAppAt(index, size)
   local r, c = cellRowCol(index)
   local cs, rs = tileSpan(size)
@@ -1554,7 +1919,7 @@ local function spanFreeFor(index, spanCols, spanRows, ignoreIndex)
   if ignoreIndex then
     igR, igC = cellRowCol(ignoreIndex)
     local ov = cells[ignoreIndex]
-    if type(ov) == "table" and (ov.kind == "app" or ov.kind == "folder") then
+    if isSizedTile(ov) then
       igCols, igRows = tileSpan(ov.size)
     else
       igCols, igRows = 1, 1
@@ -1626,7 +1991,7 @@ local function clearTileCells(index)
     local candidates = { index - 1, index - gridCols, index - gridCols - 1 }
     for _, cand in ipairs(candidates) do
       local o = cells[cand]
-      if type(o) == "table" and (o.kind == "app" or o.kind == "folder") then
+      if isSizedTile(o) then
         clearTileCells(cand)
         return
       end
@@ -1634,7 +1999,7 @@ local function clearTileCells(index)
     cells[index] = false
     return
   end
-  if type(v) == "table" and (v.kind == "app" or v.kind == "folder") then
+  if isSizedTile(v) then
     local cs, rs = tileSpan(v.size)
     local r, c = cellRowCol(index)
     for dr = 0, rs - 1 do
@@ -1737,7 +2102,7 @@ local function setSelectedCellSize(size)
   local idx = selectedCell
   if idx < 1 or idx > totalCells() then return end
   local v = cells[idx]
-  if type(v) ~= "table" or (v.kind ~= "app" and v.kind ~= "folder") then return end
+  if not isSizedTile(v) then return end
   local newCols, newRowsSpan = tileSpan(size)
   local oldCols, oldRowsSpan = tileSpan(v.size)
   if newCols == oldCols and newRowsSpan == oldRowsSpan then
@@ -1778,7 +2143,7 @@ local function setSelectedCellSize(size)
     while c <= gridCols do
       local ci = cellIndex(r, c)
       local cell = orig[ci]
-      if type(cell) == "table" and (cell.kind == "app" or cell.kind == "folder") then
+      if isSizedTile(cell) then
         local cs, rs = tileSpan(cell.size)
         local item = { kind = cell.kind, ref = cell, cs = cs, rs = rs }
         table.insert(flat, item)
@@ -1807,7 +2172,7 @@ local function setSelectedCellSize(size)
     reserved = {}
     for c = 1, gridCols do
       local above = orig[cellIndex(tRow - 1, c)]
-      if type(above) == "table" and (above.kind == "app" or above.kind == "folder") and tileSizeOf(above.size) == "large" then
+      if isSizedTile(above) and tileSizeOf(above.size) == "large" then
         reserved[c] = true
         if c + 1 <= gridCols then reserved[c + 1] = true end
       end
@@ -1826,7 +2191,7 @@ local function setSelectedCellSize(size)
     local row = packed[pr]
     for c = 1, gridCols do
       local slot = row[c]
-      if type(slot) == "table" and (slot.kind == "app" or slot.kind == "folder") then
+      if isSizedTile(slot) then
         newCells[cellIndex(r, c)] = slot.ref
         for dr = 0, slot.rs - 1 do
           for dc = 0, slot.cs - 1 do
@@ -1874,7 +2239,7 @@ local function parseGridFlat()
     while c <= origCols do
       local ci = (r - 1) * origCols + c
       local cell = orig[ci]
-      if type(cell) == "table" and (cell.kind == "app" or cell.kind == "folder") then
+      if isSizedTile(cell) then
         local cs, rs = tileSpan(cell.size)
         table.insert(rowFlat, { kind = cell.kind, ref = cell, cs = cs, rs = rs })
         c = c + cs
@@ -1905,7 +2270,7 @@ local function rebuildGridFromFlat(flat, cols)
     local row = packed[pr]
     for c = 1, cols do
       local slot = row[c]
-      if type(slot) == "table" and (slot.kind == "app" or slot.kind == "folder") then
+      if isSizedTile(slot) then
         newCells[cellIndex(gridRows, c)] = slot.ref
         for dr = 0, slot.rs - 1 do
           for dc = 0, slot.cs - 1 do
@@ -1956,7 +2321,7 @@ local function renameSelectedCell()
   if idx < 1 or idx > totalCells() then return end
   local v = cells[idx]
   if type(v) ~= "table" then return end
-  if v.kind == "app" or v.kind == "folder" then v.label = trim(renameText)
+  if v.kind == "app" or v.kind == "folder" or v.kind == "action" or v.kind == "cmd" then v.label = trim(renameText)
   elseif v.kind == "separator" then v.label = trim(renameText) end
   pcall(function() saveGrid() end)
   render()
@@ -2004,25 +2369,206 @@ local function removeSelectedCell()
   render()
 end
 
+-- Keyboard navigation (capture_keys in plugin.toml). kbPane tracks which
+-- pane the arrows drive: "list" or "grid". Left-clicking tiles switches
+-- to grid; group headers switch back to list. Enter is not captured (the
+-- search input's onSubmit already delivers it), so onSubmit launches
+-- whichever pane is focused.
+local kbPane = "list"
+
+local moveGridSelection = nil
+local activateGridCell = nil
+
+local function moveListSelection(delta)
+  local results = filteredApps()
+  if #results == 0 then return end
+  if selectedIndex < 1 or selectedIndex > #results then selectedIndex = 1 end
+  selectedIndex = ((selectedIndex - 1 + delta) % #results) + 1
+  local app = results[selectedIndex]
+  if app then letterRevealKey = "app-" .. tostring(app.id) end
+end
+
+local function moveFolderSelection(chord)
+  local folder = openFolderRef
+  if not folder then return end
+  local n = #(folder.items or {})
+  if n == 0 then return end
+  local pos = selectedFolderItem
+  if pos < 1 or pos > n then
+    selectedFolderItem = 1
+    return
+  end
+  local cols = gridCols
+  local r = math.floor((pos - 1) / cols) + 1
+  local c = ((pos - 1) % cols) + 1
+  if chord == "up" then r = r - 1
+  elseif chord == "down" then r = r + 1
+  elseif chord == "left" then c = c - 1
+  elseif chord == "right" then c = c + 1 end
+  local maxR = math.ceil(n / cols)
+  if r < 1 then r = 1 end
+  if r > maxR then r = maxR end
+  if c < 1 then c = 1 end
+  if c > cols then c = cols end
+  local np = (r - 1) * cols + c
+  if np > n then np = n end
+  if np ~= pos then selectedFolderItem = np end
+end
+
 -- Delete key removes the selected tile -- or the selected list group
 -- when browsing (capture_keys in plugin.toml). Clicking a group header
 -- selects it and clears the tile selection, and vice versa, so the two
 -- never compete. Ignored while editing text (tile controls or group
--- rename open), in folder view, on key release, and on held-key repeats.
+-- rename open), in folder view, on key release, and on held-key repeats
+-- (repeats are allowed for arrow navigation).
 function onKey(chord, pressed, repeated)
-  if chord == nil or lower(chord) ~= "delete" then return end
-  if not pressed or repeated then return end
-  if openFolderRef or editingCell ~= 0 or renamingListGroupId ~= "" or placesEditing then return end
-  if trim(query) == "" and selectedListGroupId ~= "" and selectedListGroupId ~= "__ungrouped__" then
-    deleteListGroup(selectedListGroupId)
-    selectedListGroupId = ""
+  local c = lower(chord or "")
+  local isArrow = (c == "up" or c == "down" or c == "left" or c == "right")
+  if c ~= "delete" and not isArrow then return end
+  if not pressed then return end
+  if c == "delete" and repeated then return end
+  -- Folder view: arrows move between its items.
+  if openFolderRef then
+    if not isArrow then return end
+    if editingCell ~= 0 or renamingListGroupId ~= "" or placesEditing then return end
+    moveFolderSelection(c)
     render()
     return
   end
-  if selectedCell < 1 or selectedCell > totalCells() then return end
-  local v = cells[selectedCell]
-  if type(v) ~= "table" or isSkipCell(v) then return end
-  removeSelectedCell()
+  if editingCell ~= 0 or renamingListGroupId ~= "" or placesEditing then return end
+  if c == "delete" then
+    if trim(query) == "" and selectedListGroupId ~= "" and selectedListGroupId ~= "__ungrouped__" then
+      deleteListGroup(selectedListGroupId)
+      selectedListGroupId = ""
+      render()
+      return
+    end
+    if selectedCell < 1 or selectedCell > totalCells() then return end
+    local v = cells[selectedCell]
+    if type(v) ~= "table" or isSkipCell(v) then return end
+    removeSelectedCell()
+    return
+  end
+  -- Arrow navigation. The inline app editor owns its keys while open.
+  if listSelectedAppId ~= "" then return end
+  if c == "up" or c == "down" then
+    local delta = (c == "down") and 1 or -1
+    if kbPane == "grid" then
+      if moveGridSelection(delta, 0) then render() end
+    else
+      moveListSelection(delta)
+      render()
+    end
+    return
+  end
+  if c == "right" then
+    if kbPane ~= "grid" then
+      kbPane = "grid"
+      if selectedCell < 1 or selectedCell > totalCells() then moveGridSelection(0, 0) end
+      render()
+    else
+      if moveGridSelection(0, 1) then render() end
+    end
+    return
+  end
+  if c == "left" then
+    if kbPane ~= "grid" then return end
+    if not moveGridSelection(0, -1) then
+      -- At the grid's left edge: hand focus back to the list.
+      kbPane = "list"
+    end
+    render()
+    return
+  end
+end
+
+function addActionTile(actionId)
+  local def = ActionTiles.def(actionId)
+  if not def then return end
+  local idx = findFirstFreeSlot("small")
+  if not idx then
+    gridRows = gridRows + 1
+    ensureCells()
+    idx = findFirstFreeSlot("small")
+  end
+  if idx then
+    cells[idx] = { kind = "action", action = def.id, label = def.label, size = "small", icon = "" }
+    selectedCell = idx
+    selectedListGroupId = ""
+    editingCell = 0
+    kbPane = "grid"
+    pcall(function() saveGrid() end)
+    render()
+  end
+end
+
+function addCmdTile(label, cmd)
+  local cleanCmd = trim(tostring(cmd or ""))
+  if cleanCmd == "" then
+    pcall(function() noctalia.notify("Metro", "Enter a command or URL") end)
+    return
+  end
+  local idx = findFirstFreeSlot("small")
+  if not idx then
+    gridRows = gridRows + 1
+    ensureCells()
+    idx = findFirstFreeSlot("small")
+  end
+  if idx then
+    local cleanLabel = trim(tostring(label or ""))
+    if cleanLabel == "" then cleanLabel = placeLabelFromPath(cleanCmd) end
+    cells[idx] = { kind = "cmd", label = cleanLabel, cmd = cleanCmd, size = "small", icon = "" }
+    selectedCell = idx
+    selectedListGroupId = ""
+    editingCell = 0
+    kbPane = "grid"
+    pcall(function() saveGrid() end)
+    render()
+  end
+end
+
+-- User-panel buttons: any action tile kind, or a custom command/URL
+-- button, appended to the third column's Actions section.
+function addPanelAction(actionId)
+  local def = ActionTiles.def(actionId)
+  if not def then return end
+  for _, b in ipairs(panelButtons) do
+    if type(b) == "table" and b.kind == "action" and b.action == def.id then
+      pcall(function() noctalia.notify("Metro", "Already on the panel") end)
+      return
+    end
+  end
+  table.insert(panelButtons, { kind = "action", action = def.id })
+  pcall(function() saveGrid() end)
+  render()
+end
+
+function addPanelCmd(label, cmd)
+  local cleanCmd = trim(tostring(cmd or ""))
+  if cleanCmd == "" then
+    pcall(function() noctalia.notify("Metro", "Enter a command or URL") end)
+    return
+  end
+  for _, b in ipairs(panelButtons) do
+    if type(b) == "table" and b.kind == "cmd" and b.cmd == cleanCmd then
+      pcall(function() noctalia.notify("Metro", "Already on the panel") end)
+      return
+    end
+  end
+  local cleanLabel = trim(tostring(label or ""))
+  if cleanLabel == "" then cleanLabel = placeLabelFromPath(cleanCmd) end
+  table.insert(panelButtons, { kind = "cmd", label = cleanLabel, cmd = cleanCmd })
+  editorDraft.panelCmdLabel = ""
+  editorDraft.panelCmdText = ""
+  pcall(function() saveGrid() end)
+  render()
+end
+
+function removePanelButton(index)
+  if type(index) ~= "number" or index < 1 or index > #panelButtons then return end
+  table.remove(panelButtons, index)
+  pcall(function() saveGrid() end)
+  render()
 end
 
 local function addFolder()
@@ -2125,7 +2671,7 @@ local function insertTileAtSectionStart(src, fromIndex, size, startRow, endRow)
     local c = 1
     while c <= gridCols do
       local cell = orig[cellIndex(r, c)]
-      if type(cell) == "table" and (cell.kind == "app" or cell.kind == "folder") then
+      if isSizedTile(cell) then
         local cs, rs = tileSpan(cell.size)
         table.insert(flat, { kind = cell.kind, ref = cell, cs = cs, rs = rs })
         c = c + cs
@@ -2146,7 +2692,7 @@ local function insertTileAtSectionStart(src, fromIndex, size, startRow, endRow)
     reserved = {}
     for c = 1, gridCols do
       local above = orig[cellIndex(startRow - 1, c)]
-      if type(above) == "table" and (above.kind == "app" or above.kind == "folder") and tileSizeOf(above.size) == "large" then
+      if isSizedTile(above) and tileSizeOf(above.size) == "large" then
         reserved[c] = true
         if c + 1 <= gridCols then reserved[c + 1] = true end
       end
@@ -2165,7 +2711,7 @@ local function insertTileAtSectionStart(src, fromIndex, size, startRow, endRow)
     local row = packed[pr]
     for c = 1, gridCols do
       local slot = row[c]
-      if type(slot) == "table" and (slot.kind == "app" or slot.kind == "folder") then
+      if isSizedTile(slot) then
         newCells[cellIndex(r, c)] = slot.ref
         for dr = 0, slot.rs - 1 do
           for dc = 0, slot.cs - 1 do
@@ -2229,7 +2775,7 @@ function onSectionInsertDrop(payload, value, dragType)
   if from then
     local src = cells[from]
     if type(src) ~= "table" or isSkipCell(src) then return end
-    if src.kind ~= "app" and src.kind ~= "folder" then return end
+    if not isSizedTile(src) then return end
     selectedCell = insertTileAtSectionStart(src, from, tileSizeOf(src.size), startRow, endRow)
   else
     if p == "" then return end
@@ -2328,7 +2874,7 @@ function onTileDrop(payload, value, dragType)
     if from == to then return end
     local src = cells[from]
     if type(src) ~= "table" or isSkipCell(src) then return end
-    local size = tileSizeOf(((src.kind == "app" or src.kind == "folder") and src.size) or "small")
+    local size = tileSizeOf((isSizedTile(src) and src.size) or "small")
     local spanCols, spanRows = tileSpan(size)
     if src.kind == "separator" then spanCols, spanRows = 1, 1 end
     -- Dropping onto a folder files the tile inside it.
@@ -2355,7 +2901,7 @@ function onTileDrop(payload, value, dragType)
     -- (new row inserted there). Insert-at-start lives on the thin zone
     -- left of the section's first tile (onSectionInsertDrop).
     local destCell = cells[to]
-    if (src.kind == "app" or src.kind == "folder") and type(destCell) == "table" and destCell.kind == "separator" then
+    if isSizedTile(src) and type(destCell) == "table" and destCell.kind == "separator" then
       local startRow, endRow = sectionBoundsForSeparator(to)
       local slot = findSlotInSection(startRow, endRow, spanCols, spanRows, from)
       src.size = size
@@ -2382,10 +2928,10 @@ function onTileDrop(payload, value, dragType)
     if not canPlaceAppAt(to, size) or not spanFreeFor(to, spanCols, spanRows, from) then
       local swapped = false
       local other = cells[to]
-      -- Same-size tiles swap places (app<->app, and folder->app; dropping
-      -- an app onto a folder still files it inside, handled above).
-      if (src.kind == "app" or src.kind == "folder") and type(other) == "table"
-        and (other.kind == "app" or other.kind == "folder") then
+      -- Same-size tiles swap places (apps, folders, action and command
+      -- tiles; dropping an app onto a folder still files it inside,
+      -- handled above).
+      if isSizedTile(src) and type(other) == "table" and isSizedTile(other) then
         local oCols, oRows = tileSpan(other.size)
         local fromR, fromC = cellRowCol(from)
         local toR, toC = cellRowCol(to)
@@ -2409,7 +2955,7 @@ function onTileDrop(payload, value, dragType)
       end
     else
       clearTileCells(from)
-      if src.kind == "separator" or src.kind == "folder" then
+      if src.kind ~= "app" then
         cells[to] = src
         writeTileSkips(to, size)
       else
@@ -2484,16 +3030,26 @@ end
 function onAppMenuAction(actionId, appId)
   local id = tostring(appId or menuAppId or "")
   if id == "" then return end
-  if actionId == "add" then
+  local action = tostring(actionId or "")
+  if action == "launch" then
+    local app = appById(id)
+    if app then launchApp({ id = app.id, name = app.name }) end
+  elseif string.sub(action, 1, 7) == "action:" then
+    launchDesktopAction(id, string.sub(action, 8))
+  elseif action == "add" then
     addAppTile(id)
-  elseif actionId == "open_location" then
+  elseif action == "edit" then
+    selectListApp(id)
+  elseif action == "hide" then
+    toggleHideAppById(id)
+  elseif action == "open_location" then
     local p = appPath({ id = id })
     if p then
       pcall(function() noctalia.revealPath(p) end)
     else
       pcall(function() noctalia.notify("Metro", "No file path found for " .. id) end)
     end
-  elseif actionId == "copy_path" then
+  elseif action == "copy_path" then
     local p = appPath({ id = id }) or id
     pcall(function() noctalia.copyToClipboard(p, "text/plain") end)
     noctalia.notify("Metro", "Copied path")
@@ -2555,27 +3111,54 @@ function addListAppToTiles()
   render()
 end
 
+-- Right-click menu for an app list row: Desktop Action jump-list
+-- entries first, then the same actions as the inline edit panel.
+-- Must be called directly from a button onRightClick callback (the host
+-- keeps the pointer coordinates private and returns false otherwise).
 function openAppMenu(appId)
-  -- Select app and show inline editor (reliable). Also try context menu (needs pointer context).
-  selectListApp(appId)
-  menuAppId = tostring(appId or "")
-  pcall(function()
-    panel.openContextMenu({
-      items = {
-        { id = "add", label = "Add to tiles" },
-        { id = "open_location", label = "Open file location" },
-        { id = "copy_path", label = "Copy path" },
-      },
+  local id = tostring(appId or "")
+  if id == "" then return end
+  local app = appById(id)
+  local name = (app and app.name) or id
+  menuAppId = id
+  local items = {
+    { kind = "header", label = name },
+    { id = "launch", label = "Open" },
+  }
+  if app and type(app.actions) == "table" then
+    for _, action in ipairs(app.actions) do
+      if type(action) == "table" and action.id and action.name then
+        table.insert(items, { id = "action:" .. tostring(action.id), label = tostring(action.name) })
+      end
+    end
+  end
+  table.insert(items, { kind = "separator" })
+  table.insert(items, { id = "add", label = "Add to tiles" })
+  table.insert(items, { id = "edit", label = "Edit details…" })
+  local hidden = isHiddenApp(id)
+  table.insert(items, { id = "hide", label = hidden and "Unhide" or "Hide" })
+  table.insert(items, { id = "open_location", label = "Open file location" })
+  table.insert(items, { id = "copy_path", label = "Copy path" })
+  -- Clear the opener's hover tooltip first so it cannot paint over the menu.
+  suppressTooltips = true
+  render()
+  local opened = false
+  pcall(function() opened = panel.openContextMenu({
+      items = items,
       onActivate = "onAppMenuAction",
       context = menuAppId,
-    })
-  end)
+    }) == true end)
+  suppressTooltips = false
+  if not opened then
+    -- Not from a live pointer callback: fall back to the inline editor.
+    selectListApp(id)
+  end
 end
 
 local function makeAppRow(app, index, groupName)
   local selected = (index == selectedIndex)
   local props = { key = "app-" .. tostring(app.id), gap = 8, align = "center", paddingH = 10, paddingV = 8, radius = 8 }
-  if selected then props.fill = "primary/0.18" end
+  if selected then props.fill = fillToken("primary", 0.18) end
   local iconPath = nil
   if type(app.icon) == "string" and app.icon ~= "" then
     local okFile, exists = pcall(function() return noctalia.fileExists(app.icon) end)
@@ -2601,8 +3184,8 @@ local function makeAppRow(app, index, groupName)
       }),
     }),
     ui.row({ gap = 2, align = "center" }, {
-      ui.button({ glyph = hidden and "eye" or "eye-off", variant = "ghost", glyphSize = actionGlyph, height = actionSize, width = actionSize, tooltip = hidden and "Unhide" or "Hide", onClick = function() toggleHideAppById(app.id) end }),
-      ui.button({ glyph = "dots", variant = "ghost", glyphSize = actionGlyph, height = actionSize, width = actionSize, tooltip = "Details / edit", onClick = function() selectListApp(app.id) end }),
+      ui.button({ glyph = hidden and "eye" or "eye-off", variant = "ghost", glyphSize = actionGlyph, height = actionSize, width = actionSize, tooltip = suppressTooltips and "" or (hidden and "Unhide (right-click for actions)" or "Hide (right-click for actions)"), onClick = function() toggleHideAppById(app.id) end, onRightClick = function() openAppMenu(app.id) end }),
+      ui.button({ glyph = "dots", variant = "ghost", glyphSize = actionGlyph, height = actionSize, width = actionSize, tooltip = suppressTooltips and "" or "Details / edit (right-click for actions)", onClick = function() selectListApp(app.id) end, onRightClick = function() openAppMenu(app.id) end }),
     }),
   })
 end
@@ -2614,20 +3197,213 @@ local function selectCellForEdit(index, cell)
   renameText = cell.label or ""
   editIconText = cell.icon or ""
   editArgsText = cell.args or ""
+  editCmdText = tostring(cell.cmd or "")
+  editorDraft.open = true
   render()
+end
+
+-- Dispatch a tile double-click / keyboard Enter by kind.
+function launchTile(v, idx)
+  if not v then return end
+  if v.kind == "app" then
+    launchApp({ id = v.id, name = displayNameForCell(v) }, v.args or "")
+  elseif v.kind == "folder" then
+    if expandedFolderRef == v then expandedFolderRef = nil else expandedFolderRef = v end
+    render()
+  elseif v.kind == "action" then
+    runActionTile(v)
+  elseif v.kind == "cmd" then
+    runCmdTile(v)
+  elseif v.kind == "separator" then
+    selectCellForEdit(idx, v)
+  end
+end
+
+function gridSelectable(idx)
+  if idx < 1 or idx > totalCells() then return false end
+  local v = cells[idx]
+  if v == nil or v == false then return true end
+  if isSkipCell(v) then return false end
+  return true
+end
+
+function resolveGridOrigin(idx)
+  local v = cells[idx]
+  if not isSkipCell(v) then return idx end
+  for _, cand in ipairs({ idx - 1, idx - gridCols, idx - gridCols - 1 }) do
+    local o = cells[cand]
+    if isSizedTile(o) then
+      return cand
+    end
+  end
+  return nil
+end
+
+function selectGridCell(idx)
+  selectedCell = idx
+  selectedListGroupId = ""
+  editingCell = 0
+end
+
+-- Step the tile selection by (dr, dc), skipping covered skip cells and
+-- snapping a separator row to its separator. (0, 0) selects the first
+-- selectable cell when nothing is selected. Returns true on move.
+moveGridSelection = function(dr, dc)
+  local cur = selectedCell
+  if cur < 1 or cur > totalCells() or not gridSelectable(cur) then
+    for i = 1, totalCells() do
+      if gridSelectable(i) then
+        local origin = resolveGridOrigin(i)
+        if origin then selectGridCell(origin); return true end
+      end
+    end
+    return false
+  end
+  if dr == 0 and dc == 0 then return false end
+  local r, c = cellRowCol(cur)
+  local steps = math.max(gridCols, gridRows)
+  for _ = 1, steps do
+    r, c = r + dr, c + dc
+    if r < 1 or r > gridRows or c < 1 or c > gridCols then return false end
+    if dc == 0 then
+      for cc = 1, gridCols do
+        local sv = cells[cellIndex(r, cc)]
+        if type(sv) == "table" and sv.kind == "separator" then c = 1; break end
+      end
+    end
+    local idx = cellIndex(r, c)
+    if gridSelectable(idx) then
+      local origin = resolveGridOrigin(idx)
+      if origin and origin ~= cur then selectGridCell(origin); return true end
+      -- Landed on our own span (e.g. right from a wide tile): keep going.
+    end
+  end
+  return false
+end
+
+-- Keyboard Enter on a grid tile: launch apps, expand folders, open the
+-- edit controls for separators.
+activateGridCell = function(idx)
+  local v = cells[idx]
+  if type(v) ~= "table" then return end
+  if v.kind == "app" or v.kind == "action" or v.kind == "cmd" or v.kind == "folder" or v.kind == "separator" then
+    launchTile(v, idx)
+  end
+end
+
+-- Right-click menu for a tile's … button: launch/open plus the
+-- tile's Desktop Actions (app tiles), then the edit-panel actions.
+-- Must be called directly from the button onRightClick callback.
+local function openTileMenu(index)
+  local v = cells[index]
+  if type(v) ~= "table" then return end
+  local items = {}
+  if v.kind == "app" then
+    local name = displayNameForCell(v)
+    table.insert(items, { kind = "header", label = name })
+    table.insert(items, { id = "open", label = "Open" })
+    local app = appById(v.id)
+    if app and type(app.actions) == "table" then
+      for _, action in ipairs(app.actions) do
+        if type(action) == "table" and action.id and action.name then
+          table.insert(items, { id = "action:" .. tostring(action.id), label = tostring(action.name) })
+        end
+      end
+    end
+    table.insert(items, { kind = "separator" })
+    table.insert(items, { id = "edit", label = "Edit tile…" })
+    table.insert(items, { id = "remove", label = "Remove tile" })
+  elseif v.kind == "folder" then
+    local fname = (v.label ~= nil and v.label ~= "" and v.label or "New folder")
+    table.insert(items, { kind = "header", label = fname })
+    table.insert(items, { id = "open", label = "Open" })
+    table.insert(items, { kind = "separator" })
+    table.insert(items, { id = "edit", label = "Edit tile…" })
+    table.insert(items, { id = "remove", label = "Remove (unpack tiles)" })
+  elseif v.kind == "separator" then
+    table.insert(items, { kind = "header", label = (v.label ~= "" and v.label or "Group") })
+    table.insert(items, { id = "addrow", label = "Add row" })
+    table.insert(items, { id = "edit", label = "Edit…" })
+    table.insert(items, { id = "remove", label = "Remove" })
+  elseif v.kind == "action" then
+    table.insert(items, { kind = "header", label = displayNameForCell(v) })
+    table.insert(items, { id = "open", label = "Run now" })
+    table.insert(items, { kind = "separator" })
+    table.insert(items, { id = "edit", label = "Edit tile…" })
+    table.insert(items, { id = "remove", label = "Remove tile" })
+  elseif v.kind == "cmd" then
+    table.insert(items, { kind = "header", label = displayNameForCell(v) })
+    table.insert(items, { id = "open", label = "Run now" })
+    table.insert(items, { kind = "separator" })
+    table.insert(items, { id = "edit", label = "Edit tile…" })
+    table.insert(items, { id = "remove", label = "Remove tile" })
+  else
+    return
+  end
+  -- Clear the opener's hover tooltip first so it cannot paint over the menu.
+  suppressTooltips = true
+  render()
+  local opened = false
+  pcall(function() opened = panel.openContextMenu({
+      items = items,
+      onActivate = "onTileMenuAction",
+      context = tostring(index),
+    }) == true end)
+  suppressTooltips = false
+  if not opened then
+    -- Not from a live pointer callback: open the inline editor instead.
+    selectCellForEdit(index, v)
+  end
+end
+
+function onTileMenuAction(actionId, context)
+  local index = tonumber(tostring(context or ""))
+  if not index or index < 1 or index > totalCells() then return end
+  local v = cells[index]
+  if type(v) ~= "table" then return end
+  local action = tostring(actionId or "")
+  if action == "open" then
+    if v.kind == "app" then
+      launchApp({ id = v.id, name = displayNameForCell(v) }, v.args or "")
+    elseif v.kind == "folder" then
+      openFolderAt(index)
+    elseif v.kind == "action" then
+      runActionTile(v)
+    elseif v.kind == "cmd" then
+      runCmdTile(v)
+    end
+  elseif string.sub(action, 1, 7) == "action:" then
+    if v.kind == "app" then launchDesktopAction(v.id, string.sub(action, 8)) end
+  elseif action == "edit" then
+    selectCellForEdit(index, v)
+  elseif action == "addrow" then
+    if v.kind == "separator" then
+      local _, secEnd = sectionBoundsForSeparator(index)
+      insertRowsAt(secEnd, 1)
+      selectedCell = index
+      editingCell = 0
+      pcall(function() saveGrid() end)
+      render()
+    end
+  elseif action == "remove" then
+    selectedCell = index
+    selectedListGroupId = ""
+    editingCell = 0
+    removeSelectedCell()
+  end
 end
 
 local function makeDotsButton(index, cell, translateX, translateY)
   local actionSize = listActionSize or 24
   local actionGlyph = math.max(10, math.floor(actionSize * 0.55))
-  local props = { glyph = "dots", variant = "ghost", glyphSize = actionGlyph, height = actionSize, width = actionSize, tooltip = "Edit tile", onClick = function()
+  local props = { glyph = "dots", variant = "ghost", glyphSize = actionGlyph, height = actionSize, width = actionSize, tooltip = suppressTooltips and "" or "Edit tile (right-click for actions)", onClick = function()
     if editingCell == index then
       editingCell = 0
       render()
     else
       selectCellForEdit(index, cell)
     end
-  end }
+  end, onRightClick = function() openTileMenu(index) end }
   if translateX ~= nil then props.translateX = translateX end
   if translateY ~= nil then props.translateY = translateY end
   return ui.button(props)
@@ -2652,9 +3428,9 @@ local function makeCell(index)
   local isSel = (index == selectedCell)
   if type(v) == "table" and v.kind == "separator" then
     local sepProps = { key = "sep-" .. tostring(index), gap = 8, align = "center", paddingH = 6, paddingV = 4, radius = 6 }
-    if isSel then sepProps.fill = "primary/0.12" end
+    if isSel then sepProps.fill = fillToken("primary", 0.12) end
     local sepRow = ui.row(sepProps, {
-      ui.dragSource({ dragType = "tile", payload = "tile:" .. tostring(index), flexGrow = 1, tooltip = "Edit group", onClick = function() selectedCell = index; selectedListGroupId = ""; editingCell = 0; render() end }, {
+      ui.dragSource({ dragType = "tile", payload = "tile:" .. tostring(index), flexGrow = 1, tooltip = "Edit group", onClick = function() selectedCell = index; kbPane = "grid"; selectedListGroupId = ""; editingCell = 0; render() end }, {
         ui.row({ gap = 8, align = "center", flexGrow = 1 }, {
           ui.label({ text = (v.label ~= "" and v.label or "Group"), fontSize = 12, fontWeight = "bold", color = "on_surface/0.8" }),
           ui.separator({ thickness = 1, color = "outline_variant/0.5", flexGrow = 1 }),
@@ -2674,7 +3450,7 @@ local function makeCell(index)
     local props = {
       key = "folder-" .. tostring(index),
       width = w, height = h, radius = 10,
-      fill = isSel and "primary/0.18" or "surface_container/0.55",
+      fill = isSel and fillToken("primary", 0.18) or fillToken("surface_container", 0.55),
       border = isSel and "primary/0.8" or "outline_variant/0.35",
       borderWidth = 1,
     }
@@ -2727,6 +3503,7 @@ local function makeCell(index)
         selectedCell = index
         selectedListGroupId = ""
         editingCell = 0
+        kbPane = "grid"
         render()
       end }, { tileContent }),
       ui.row({ height = 0, justify = "end" }, {
@@ -2758,7 +3535,7 @@ local function makeCell(index)
     local props = {
       key = "tile-" .. tostring(index) .. "-" .. tostring(v.id),
       width = w, height = h, radius = 10,
-      fill = isSel and "primary/0.18" or "surface_container/0.55",
+      fill = isSel and fillToken("primary", 0.18) or fillToken("surface_container", 0.55),
       border = isSel and "primary/0.8" or "outline_variant/0.35",
       borderWidth = 1,
     }
@@ -2778,12 +3555,73 @@ local function makeCell(index)
         lastClickCell = index
         lastClickMs = now
         if isDouble then
-          launchApp({ id = v.id, name = displayNameForCell(v) }, v.args or "")
+          launchTile(v, index)
           return
         end
         selectedCell = index
         selectedListGroupId = ""
         editingCell = 0
+        kbPane = "grid"
+        render()
+      end }, { tileContent }),
+      ui.row({ height = 0, justify = "end" }, {
+        makeDotsButton(index, v, -6, -6),
+      }),
+    })
+    return ui.dropZone({ accepts = {"app","tile","folderitem"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, { tile })
+  end
+
+  if type(v) == "table" and (v.kind == "action" or v.kind == "cmd") then
+    local sz = tileSizeOf(v.size)
+    local w, h = tileDimsFor(sz)
+    local name = displayNameForCell(v)
+    local glyphName = "app-window"
+    if v.kind == "action" then
+      local def = ActionTiles.def(v.action)
+      if def then glyphName = def.glyph end
+    elseif string.match(tostring(v.cmd or ""), "^https?://") then
+      glyphName = "link"
+    else
+      glyphName = "terminal"
+    end
+    local iconPx = compactTiles and ((sz == "large") and 45 or 32) or ((sz == "large") and 56 or 40)
+    local glyphPx = compactTiles and ((sz == "large") and 32 or 24) or ((sz == "large") and 40 or 30)
+    local iconNode = nil
+    if v.icon and v.icon ~= "" then
+      local okFile, exists = pcall(function() return noctalia.fileExists(v.icon) end)
+      if okFile and exists then
+        iconNode = ui.image({ path = v.icon, width = iconPx, height = iconPx, radius = 8, fit = "contain" })
+      end
+    end
+    if not iconNode then
+      iconNode = ui.glyph({ name = glyphName, size = glyphPx, color = "primary" })
+    end
+    local props = {
+      key = "tile-" .. tostring(index) .. "-" .. v.kind,
+      width = w, height = h, radius = 10,
+      fill = isSel and fillToken("primary", 0.18) or fillToken("surface_container", 0.55),
+      border = isSel and "primary/0.8" or "outline_variant/0.35",
+      borderWidth = 1,
+    }
+    local tileContent = ui.column({ gap = compactTiles and 6 or 8, align = "center", justify = "center", flexGrow = 1, height = h, padding = compactTiles and 8 or 10 }, {
+      iconNode,
+      ui.label({ text = name, fontSize = compactTiles and 10 or 11, maxLines = 2, textAlign = "center", maxWidth = w - (compactTiles and 12 or 16) }),
+    })
+    local tile = ui.column(props, {
+      ui.dragSource({ dragType = "tile", payload = "tile:" .. tostring(index), flexGrow = 1, tooltip = name .. " (click to select, double-click to run)", onClick = function()
+        local now = 0
+        pcall(function() now = noctalia.nowMs() or 0 end)
+        local isDouble = (selectedCell == index and lastClickCell == index and now > 0 and (now - lastClickMs) <= 450)
+        lastClickCell = index
+        lastClickMs = now
+        if isDouble then
+          launchTile(v, index)
+          return
+        end
+        selectedCell = index
+        selectedListGroupId = ""
+        editingCell = 0
+        kbPane = "grid"
         render()
       end }, { tileContent }),
       ui.row({ height = 0, justify = "end" }, {
@@ -2798,12 +3636,12 @@ local function makeCell(index)
   local slotW, slotH = tileDimsFor("small")
   local box = ui.box({
     width = slotW, height = slotH, radius = 10,
-    fill = showSlot and "surface_container/0.12" or "surface_container/0.01",
+    fill = showSlot and fillToken("surface_container", 0.12) or fillToken("surface_container", 0.01),
     border = showSlot and "outline_variant/0.15" or "outline_variant/0.01",
     borderWidth = 1,
   })
   return ui.dropZone({ accepts = {"app","tile","folderitem"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, {
-    ui.dragSource({ dragType = "tile", payload = "tile:" .. tostring(index), onClick = function() selectedCell = index; selectedListGroupId = ""; editingCell = 0; render() end }, { box })
+    ui.dragSource({ dragType = "tile", payload = "tile:" .. tostring(index), onClick = function() selectedCell = index; kbPane = "grid"; selectedListGroupId = ""; editingCell = 0; render() end }, { box })
   })
 end
 
@@ -2829,7 +3667,7 @@ local function makeFolderItemNode(item, pos)
   local tileContent = ui.column({
     gap = compactTiles and 4 or 8, align = "center", justify = "center", height = h, padding = compactTiles and 5 or 10,
     width = w, radius = 10,
-    fill = isSel and "primary/0.18" or "surface_container/0.55",
+    fill = isSel and fillToken("primary", 0.18) or fillToken("surface_container", 0.55),
     border = isSel and "primary/0.8" or "outline_variant/0.35",
     borderWidth = 1,
   }, {
@@ -2855,7 +3693,7 @@ end
 
 local function makeFolderEmptySlot(insertPos)
   local w, h = tileDimsFor("small")
-  local box = ui.box({ width = w, height = h, radius = 10, fill = "surface_container/0.01", border = "outline_variant/0.01", borderWidth = 1 })
+  local box = ui.box({ width = w, height = h, radius = 10, fill = fillToken("surface_container", 0.01), border = "outline_variant/0.01", borderWidth = 1 })
   return ui.dropZone({ accepts = {"app", "folderitem"}, value = tostring(insertPos), onDrop = "onFolderItemDrop", direction = "column" }, { box })
 end
 
@@ -2957,6 +3795,7 @@ local function makeListGroupHeader(group, visibleCount)
       if selectedListGroupId == gid then selectedListGroupId = "" else selectedListGroupId = gid end
       selectedCell = 0
       editingCell = 0
+      kbPane = "list"
       render()
     end }, { nameRow }))
   else
@@ -2972,7 +3811,7 @@ local function makeListGroupHeader(group, visibleCount)
       end)
     end }))
   end
-  local row = ui.row({ key = "lgroup-head-" .. gid, gap = 4, align = "center", paddingH = 6, paddingV = 4, radius = 6, fill = (group ~= nil and selectedListGroupId == gid) and "primary/0.18" or nil }, children)
+  local row = ui.row({ key = "lgroup-head-" .. gid, gap = 4, align = "center", paddingH = 6, paddingV = 4, radius = 6, fill = (group ~= nil and selectedListGroupId == gid) and fillToken("primary", 0.18) or nil }, children)
   local drop = ui.dropZone({ accepts = {"app", "listgroup"}, value = gid, onDrop = "onListGroupDrop", direction = "row", flexGrow = 1 }, { row })
   if not renaming then
     if openListGroupMenuId == gid then
@@ -3039,11 +3878,23 @@ function render()
   iconRenderSeq = iconRenderSeq + 1
   iconDeadlineMs = 0
   iconCutoffReached = false
+  iconSliceMs = 6
   local okAs, as = pcall(function() return noctalia.getConfig("list_action_size") end)
   if okAs and tonumber(as) then listActionSize = tonumber(as) else listActionSize = 24 end
+  panelOpacityFactor = 1.0
+  local okOp, op = pcall(function() return noctalia.getConfig("panel_opacity") end)
+  if okOp and tonumber(op) then
+    local pct = math.floor(tonumber(op))
+    if pct < 20 then pct = 20 end
+    if pct > 100 then pct = 100 end
+    panelOpacityFactor = pct / 100
+  end
   local results = filteredApps()
   if selectedIndex > #results then selectedIndex = 1 end
   if selectedIndex < 1 then selectedIndex = 1 end
+  -- Long lists leave less budget headroom, so shrink each icon slice;
+  -- short lists keep resolving fast.
+  iconSliceMs = (#results > 150) and 3 or 6
 
   local browsing = (trim(query) == "")
   local groupByApp = {}
@@ -3089,6 +3940,9 @@ function render()
   if loading or scanRequested or gameScanRequested then
     table.insert(listChildren, ui.label({ text = "Scanning apps in background... " .. tostring(#apps) .. " found so far", color = "on_surface/0.7", fontSize = 12 }))
   end
+  -- All visible rows build every render: measured well inside the script
+  -- CPU budget (row building is cheap; icon work stays sliced), so no
+  -- chunking is needed.
   if #recentApps > 0 then
     table.insert(listChildren, ui.row({ key = "recent-head", gap = 4, align = "center", paddingH = 6, paddingV = 4 }, {
       ui.button({ key = "recent-toggle", glyph = recentlyAddedCollapsed and "chevron-right" or "chevron-down", variant = "ghost", glyphSize = 14, width = 22, height = 22, tooltip = recentlyAddedCollapsed and "Expand Recently added" or "Collapse Recently added", onClick = function()
@@ -3107,9 +3961,6 @@ function render()
     end
   end
   if browsing and #listGroups > 0 and (#results > 0 or loading or scanRequested or gameScanRequested) then
-    -- Grouped browsing. Row creation is capped at the same 120 the flat
-    -- list uses, so collapsing groups frees capacity for later groups
-    -- instead of rendering every visible app at once.
     local counts = {}
     local visibleApps = {}
     for _, a in ipairs(apps) do
@@ -3120,16 +3971,13 @@ function render()
         counts[k] = (counts[k] or 0) + 1
       end
     end
-    local rendered = 0
     local function appendGroupRows(group)
       if group and group.collapsed then return end
       for _, a in ipairs(visibleApps) do
-        if rendered >= 120 then break end
         local g = groupByApp[a.id]
         if (group == nil and g == nil) or (group ~= nil and g == group) then
           table.insert(listChildren, makeAppRow(a, flatIndexById[a.id] or 0))
           noteLetter(a)
-          rendered = rendered + 1
         end
       end
     end
@@ -3154,11 +4002,27 @@ function render()
       ui.glyph({ name = "search", size = 16, color = "on_surface/0.7" }),
       ui.input({ key = "search-" .. tostring(openCount), value = "", placeholder = "Search programs and files...", flexGrow = 1, focus = true,
         onChange = function(v) query = tostring(v or ""); selectedIndex = 1; letterRevealKey = ""; render() end,
-        onSubmit = function() local r = filteredApps(); if #r >= 1 then launchApp(r[selectedIndex] or r[1]) end end,
+        onSubmit = function()
+          -- Enter launches whichever pane the keyboard is driving.
+          if openFolderRef then
+            local items = openFolderRef.items or {}
+            local it = items[selectedFolderItem]
+            if it then
+              local iname = (it.label ~= nil and it.label ~= "" and it.label) or (appById(it.id) and appById(it.id).name or it.id)
+              launchApp({ id = it.id, name = iname }, it.args or "")
+            end
+            return
+          end
+          if kbPane == "grid" and selectedCell >= 1 and selectedCell <= totalCells() then
+            local v = cells[selectedCell]
+            if type(v) == "table" and not isSkipCell(v) then activateGridCell(selectedCell); return end
+          end
+          local r = filteredApps(); if #r >= 1 then launchApp(r[selectedIndex] or r[1]) end
+        end,
       }),
     }),
     ui.separator({ thickness = 1, color = "outline_variant/0.5" }),
-    ui.label({ text = (trim(query) == "" and "All apps" or "Search results") .. " (drag or + to place)", fontSize = 11, color = "on_surface/0.6" }),
+    ui.label({ text = (trim(query) == "" and "All apps" or ("Search results" .. (SearchScope.scope and (" · " .. SearchScope.scope .. (SearchScope.arg ~= "" and ":" .. SearchScope.arg or "")) or ""))) .. " (drag or + to place)", fontSize = 11, color = "on_surface/0.6" }),
   }
 
   if browsing then
@@ -3177,7 +4041,7 @@ function render()
     local a = appById(listSelectedAppId)
     local p = appPath({ id = listSelectedAppId }) or listSelectedAppId
     local groupOptions, groupSelIndex = listGroupOptionsFor(listSelectedAppId)
-    table.insert(leftChildren, ui.column({ gap = 6, padding = 8, radius = 8, fill = "surface_container/0.35", border = "outline_variant/0.3", borderWidth = 1 }, {
+    table.insert(leftChildren, ui.column({ gap = 6, padding = 8, radius = 8, fill = fillToken("surface_container", 0.35), border = "outline_variant/0.3", borderWidth = 1 }, {
       ui.row({ gap = 6, align = "center" }, {
         ui.label({ text = (a and a.name or listSelectedAppId), fontSize = 12, fontWeight = "bold", flexGrow = 1, maxLines = 1 }),
         ui.button({ text = "Add to tiles", variant = "ghost", onClick = function() addListAppToTiles() end }),
@@ -3189,7 +4053,7 @@ function render()
       ui.input({ key = "largs-" .. tostring(openCount), value = listEditArgs, placeholder = "Launch args", onChange = "onListArgsChange" }),
       ui.row({ gap = 6, align = "center" }, {
         ui.label({ text = "Add to group", fontSize = 11, color = "on_surface/0.7" }),
-        ui.select({ key = "lgroup-select-" .. tostring(listSelectedAppId), options = groupOptions, selectedIndex = groupSelIndex, flexGrow = 1, controlSize = "sm", tooltip = "Move app to group", onChange = function(value)
+        ui.select({ key = "lgroup-select-" .. tostring(listSelectedAppId), options = groupOptions, selectedIndex = groupSelIndex, flexGrow = 1, controlSize = "sm", onChange = function(value)
           local idx = tonumber(value) or 0
           local g, created = applyListGroupSelect(listSelectedAppId, idx)
           if created and g then
@@ -3321,7 +4185,7 @@ function render()
           emitInsertRows()
           table.insert(gridChildren, makeCell(idx))
           c = gridCols + 1
-        elseif type(v) == "table" and (v.kind == "app" or v.kind == "folder") and tileSizeOf(v.size) == "large" then
+        elseif isSizedTile(v) and tileSizeOf(v.size) == "large" then
           -- Band: the large tile plus a stacked column for each column
           -- to its right, combining both rows it spans into one visual
           -- row (flex rows cannot overlap two physical rows otherwise).
@@ -3372,7 +4236,7 @@ function render()
           c = gridCols + 1
         else
           local cellSpan = 1
-          if type(v) == "table" and (v.kind == "app" or v.kind == "folder") and tileSizeOf(v.size) ~= "small" then
+          if isSizedTile(v) and tileSizeOf(v.size) ~= "small" then
             cellSpan = 2
           end
           -- Once a folder in this row has expanded, the row flows: empty
@@ -3430,59 +4294,16 @@ function render()
   end
   end
 
-  local editRow1 = {
-    ui.label({ text = arrangeMode and "Arrange mode" or "Tiles", fontSize = 12, color = "on_surface/0.7", flexGrow = 1 }),
-    ui.button({ text = "+ Sep row", variant = "ghost", onClick = function() addSeparatorRow() end }),
-    ui.button({ text = "+ Folder", variant = "ghost", onClick = function() addFolder() end }),
-  }
-  table.insert(editRow1, ui.button({ text = (arrangeMode and "Done" or "Arrange"), variant = arrangeMode and "primary" or "ghost", onClick = function() arrangeMode = not arrangeMode; render() end }))
-  local editRow2 = nil
-  local editRow3 = nil
-  if editingCell >= 1 and editingCell == selectedCell and editingCell <= totalCells() then
-    local v = cells[editingCell]
-    if type(v) == "table" and (v.kind == "app" or v.kind == "separator" or v.kind == "folder") then
-      editRow2 = {
-        ui.input({ key = "rename-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = v.label or "", placeholder = "Name", width = 140, onChange = "onTileRenameChange" }),
-        ui.button({ text = "Rename", variant = "ghost", onClick = function() renameSelectedCell() end }),
-      }
-      if v.kind == "folder" then
-        table.insert(editRow2, ui.button({ text = "Open", variant = "ghost", onClick = function() openFolderAt(selectedCell) end }))
-      end
-      if v.kind == "separator" then
-        table.insert(editRow2, ui.button({ text = "Add row", variant = "ghost", onClick = function()
-          local _, secEnd = sectionBoundsForSeparator(selectedCell)
-          insertRowsAt(secEnd, 1)
-          pcall(function() saveGrid() end)
-          render()
-        end }))
-      end
-      if v.kind == "app" or v.kind == "folder" then
-        table.insert(editRow2, ui.button({ text = "S", variant = "ghost", onClick = function() setSelectedCellSize("small") end }))
-        table.insert(editRow2, ui.button({ text = "W", variant = "ghost", onClick = function() setSelectedCellSize("wide") end }))
-        table.insert(editRow2, ui.button({ text = "L", variant = "ghost", onClick = function() setSelectedCellSize("large") end }))
-      end
-      table.insert(editRow2, ui.button({ text = "Remove", variant = "ghost", onClick = function() removeSelectedCell() end }))
-    end
-    if type(v) == "table" and v.kind == "app" then
-      local p = appPath({ id = v.id }) or tostring(v.id)
-      editRow3 = {
-        ui.input({ key = "icon-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = v.icon or "", placeholder = "Icon path (optional)", width = 170, onChange = "onTileIconChange" }),
-        ui.input({ key = "args-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = v.args or "", placeholder = "Launch args", width = 120, onChange = "onTileArgsChange" }),
-        ui.button({ text = "Apply", variant = "ghost", onClick = function() applySelectedIconArgs() end }),
-        ui.button({ text = "Open location", variant = "ghost", onClick = function() openSelectedLocation() end }),
-      }
-    end
-  end
-
   local rightChildren = {
     ui.row({ gap = 8, align = "center", justify = "space_between" }, {
       ui.label({ text = "Start", fontSize = 28, fontWeight = "light" }),
       ui.label({ text = "Tiles", fontSize = 12, color = "on_surface/0.7" }),
     }),
-    ui.row({ gap = 6, align = "center" }, editRow1),
+    ui.row({ gap = 6, align = "center" }, {
+      ui.label({ text = arrangeMode and "Arrange mode" or "Tiles", fontSize = 12, color = "on_surface/0.7", flexGrow = 1 }),
+      ui.button({ text = (arrangeMode and "Done" or "Arrange"), variant = arrangeMode and "primary" or "ghost", onClick = function() arrangeMode = not arrangeMode; render() end }),
+    }),
   }
-  if editRow2 then table.insert(rightChildren, ui.row({ gap = 6, align = "center" }, editRow2)) end
-  if editRow3 then table.insert(rightChildren, ui.row({ gap = 6, align = "center" }, editRow3)) end
   if folderMode then
     table.insert(rightChildren, ui.row({ gap = 8, align = "center" }, {
       ui.dropZone({ accepts = {"app", "folderitem"}, value = "back", onDrop = "onFolderItemDrop", direction = "row" }, {
@@ -3494,9 +4315,10 @@ function render()
   end
   table.insert(rightChildren, ui.scroll({ flexGrow = 1 }, { ui.column({ gap = tileGapPx }, gridChildren) }))
 
-  local right = ui.column({ gap = 10, width = 560, padding = 14 }, rightChildren)
-
-  -- One shared footer across the apps and tiles panes.
+  -- Shared counts/labels for the Library section (third column) below.
+  -- Keys are essential here: without them the reconciler reuses button
+  -- controls by position when the foldout opens/closes, leaking stale
+  -- glyphs (e.g. chevron/power) onto neighbouring text-only buttons.
   local cooldownLeft = rescanCooldownLeftMs()
   local scanAppsText = "Rescan"
   if cooldownLeft > 0 then
@@ -3507,138 +4329,288 @@ function render()
   if gameCooldownLeft > 0 then
     scanGamesText = "Scan games (" .. tostring(math.ceil(gameCooldownLeft / 1000)) .. "s)"
   end
-  -- Keys are essential here: without them the reconciler reuses button
-  -- controls by position when the foldout opens/closes, leaking stale
-  -- glyphs (e.g. chevron/power) onto neighbouring text-only buttons.
-  local footerChildren = {
-    ui.label({ key = "apps-count", text = tostring(#apps) .. " apps", fontSize = 10, color = "on_surface/0.5", flexGrow = 1 }),
-    ui.button({ key = "toggle-hidden", glyph = showHidden and "eye-off" or "eye", variant = "ghost", glyphSize = 16, tooltip = showHidden and "Hide hidden" or "Show hidden", onClick = function() toggleShowHidden() end }),
-    ui.button({ key = "places-toggle", glyph = "folder", text = "Places", variant = "ghost", glyphSize = 14, tooltip = "Places", onClick = function()
-      if openPlacesNativeMenu() then return end
-      placesOpen = not placesOpen
-      if not placesOpen then
-        placesEditing = false
-        placesAdding = false
-        placeDraftLabel = ""
-        placeDraftPath = ""
-      end
-      render()
-    end, onRightClick = function()
-      if not openPlacesNativeMenu() then
-        placesOpen = true
-        placesEditing = true
-        render()
-      end
-    end }),
-  }
-  -- Scan foldout: options slide out to the left of the Scan toggle.
-  if scanFoldoutOpen then
-    table.insert(footerChildren, ui.button({ key = "scan-apps", text = scanAppsText, variant = "ghost", enabled = cooldownLeft <= 0, tooltip = "Rescan apps", onClick = "rescanApps" }))
-    if detectGameLauncher() then
-      table.insert(footerChildren, ui.button({ key = "scan-games", text = scanGamesText, variant = "ghost", enabled = gameCooldownLeft <= 0 and not gameScanRequested and not scanRequested, tooltip = "Scan games via Game Launcher", onClick = function() onScanGamesClick() end }))
-    end
-  end
-  table.insert(footerChildren, ui.button({ key = "scan-toggle", glyph = scanFoldoutOpen and "chevron-right" or "chevron-left", text = "Scan", variant = "ghost", glyphSize = 14, tooltip = "Scan options", onClick = function() scanFoldoutOpen = not scanFoldoutOpen; render() end }))
   -- Cold duplicate computation is deferred past the first render (the
   -- count fills in on the next render, which icons already schedule).
   local dupeCount = (iconRenderSeq >= 3) and #duplicateLosers() or 0
   local dupeText = "Remove duplicates"
   if dupeCount > 0 then dupeText = "Remove duplicates (" .. tostring(dupeCount) .. ")" end
-  table.insert(footerChildren, ui.button({ key = "remove-duplicates", text = dupeText, variant = "ghost", tooltip = "Hide duplicate entries, preferring Steam games", onClick = function() removeDuplicates() end }))
-  table.insert(footerChildren, ui.button({ key = "settings", glyph = "settings", variant = "ghost", tooltip = "Settings", onClick = function() panel.close(); pcall(function() noctalia.runAsync({"noctalia","msg","settings-open"}) end) end }))
-  table.insert(footerChildren, ui.button({ key = "power", glyph = "power", variant = "ghost", tooltip = "Power", onClick = function() pcall(function() noctalia.togglePanel("session") end); panel.close() end }))
 
-  local mainChildren = {
-    ui.row({ gap = 0, flexGrow = 1 }, {
-      left,
-      ui.separator({ orientation = "vertical", thickness = 1, color = "outline_variant/0.4", spacing = 4 }),
-      right,
-    }),
-  }
-  if placesOpen then
-    -- Upward dropdown anchored above the Places footer button. Built-in
-    -- XDG places are fixed; custom shortcuts can be added/removed in
-    -- Edit mode (persisted in places.json).
-    local allPlaces = allPlacesList()
-    local placeRows = {}
-    for _, place in ipairs(allPlaces) do
-      local p = place
-      if placesEditing and p.customIndex then
-        table.insert(placeRows, ui.row({ key = "place-row-" .. tostring(p.customIndex), gap = 4, align = "center" }, {
-          ui.button({ key = "place-open-" .. tostring(p.customIndex), text = p.label, variant = "ghost", glyph = "folder", contentAlign = "start", flexGrow = 1, enabled = false, tooltip = p.path }),
-          ui.button({ key = "place-remove-" .. tostring(p.customIndex), text = "X", variant = "ghost", tooltip = "Remove shortcut", onClick = function()
-            removeCustomPlace(p.customIndex)
-            render()
-          end }),
-        }))
-      else
-        table.insert(placeRows, ui.button({ key = "place-" .. (p.customIndex and ("c" .. tostring(p.customIndex)) or p.label), text = p.label, variant = "ghost", glyph = "folder", contentAlign = "start", enabled = not placesEditing, tooltip = p.path, onClick = function() openPlace(p.path) end }))
-      end
-    end
-    local menuChildren = {
-      ui.label({ key = "places-menu-title", text = "Places", fontSize = 12, fontWeight = "bold", color = "on_surface/0.85", paddingH = 6 }),
+  -- Tile editor: always-visible third column on the right. Apps are
+  -- still added by dragging them from the list; the other kinds are
+  -- created here, and the selected tile's controls adapt to its kind.
+  -- Arrange mode now only toggles empty-slot visibility in the grid.
+  local editor = nil
+  do
+    local actionLabels = {}
+    for _, def in ipairs(ActionTiles.defs) do table.insert(actionLabels, def.label) end
+    -- The edit toggle lives in the column footer now; the header is just
+    -- a title in both modes.
+    local editorChildren = {
+      ui.label({ text = editorDraft.open and "Edit tiles" or "Control", fontSize = 28, fontWeight = "light" }),
     }
-    local scrollH = math.min(260, math.max(150, (#placeRows * 36) + 8))
-    table.insert(menuChildren, ui.scroll({ key = "places-scroll", height = scrollH }, placeRows))
-    table.insert(menuChildren, ui.separator({ key = "places-sep", thickness = 1, color = "outline_variant/0.4" }))
-    if placesEditing then
-      if placesAdding then
-        table.insert(menuChildren, ui.input({ key = "place-label-" .. tostring(placeDraftSeq), value = placeDraftLabel, placeholder = "Name (optional)", flexGrow = 1, height = 32, focus = true, onChange = function(v) placeDraftLabel = tostring(v or "") end }))
-        table.insert(menuChildren, ui.input({ key = "place-path-" .. tostring(placeDraftSeq), value = placeDraftPath, placeholder = "Folder path (e.g. ~/Projects)", flexGrow = 1, height = 32, onChange = function(v) placeDraftPath = tostring(v or "") end }))
-        table.insert(menuChildren, ui.row({ key = "place-add-actions", gap = 6, align = "center" }, {
-          ui.button({ key = "place-save", text = "Save", variant = "primary", flexGrow = 1, onClick = function()
-            if addCustomPlace(placeDraftLabel, placeDraftPath) then
-              placesAdding = false
-              placeDraftLabel = ""
-              placeDraftPath = ""
-              placeDraftSeq = placeDraftSeq + 1
-            end
-            render()
-          end }),
-          ui.button({ key = "place-add-cancel", text = "Cancel", variant = "ghost", onClick = function()
-            placesAdding = false
-            placeDraftLabel = ""
-            placeDraftPath = ""
-            placeDraftSeq = placeDraftSeq + 1
-            render()
-          end }),
-        }))
-      else
-        table.insert(menuChildren, ui.row({ key = "places-edit-row", gap = 6, align = "center" }, {
-          ui.button({ key = "place-add-btn", text = "+ Add shortcut", variant = "ghost", contentAlign = "start", flexGrow = 1, onClick = function()
-            placesAdding = true
-            placeDraftSeq = placeDraftSeq + 1
-            render()
-          end }),
-          ui.button({ key = "place-edit-done", text = "Done", variant = "ghost", onClick = function()
-            placesEditing = false
-            render()
+    if editorDraft.open then
+      table.insert(editorChildren, ui.label({ text = "Add tiles", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7" }))
+      table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
+        ui.button({ text = "+ Folder", variant = "ghost", onClick = function() addFolder() end }),
+        ui.button({ text = "+ Sep row", variant = "ghost", onClick = function() addSeparatorRow() end }),
+      }))
+      table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
+        ui.select({ key = "new-action", options = actionLabels, selectedIndex = editorDraft.actionIdx, controlSize = "sm", onChange = function(value)
+          editorDraft.actionIdx = tonumber(value) or 0
+          render()
+        end }),
+        ui.button({ text = "+ Action", variant = "ghost", onClick = function()
+          local def = ActionTiles.defs[editorDraft.actionIdx + 1]
+          if def then addActionTile(def.id) end
+        end }),
+      }))
+      table.insert(editorChildren, ui.input({ key = "newcmd-label", value = editorDraft.cmdLabel, placeholder = "Command label", onChange = function(v) editorDraft.cmdLabel = tostring(v or "") end }))
+      table.insert(editorChildren, ui.input({ key = "newcmd-text", value = editorDraft.cmdText, placeholder = "Command or URL", onChange = function(v) editorDraft.cmdText = tostring(v or "") end }))
+      table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
+        ui.button({ text = "+ Command", variant = "ghost", onClick = function()
+          addCmdTile(editorDraft.cmdLabel, editorDraft.cmdText)
+          editorDraft.cmdLabel = ""
+          editorDraft.cmdText = ""
+        end }),
+      }))
+      table.insert(editorChildren, ui.label({ text = "Drag apps from the list to add them as tiles.", fontSize = 10, color = "on_surface/0.5" }))
+      -- User-panel buttons: any action kind, or a custom command/URL
+      -- button, for the third column's Actions section.
+      table.insert(editorChildren, ui.separator({ thickness = 1, color = "outline_variant/0.4" }))
+      table.insert(editorChildren, ui.label({ text = "Panel buttons", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7" }))
+      for i, b in ipairs(panelButtons) do
+        local blabel = ""
+        if type(b) == "table" and b.kind == "cmd" then
+          blabel = tostring(b.label or b.cmd or "Command")
+        else
+          local aid = (type(b) == "table") and b.action or b
+          local def = ActionTiles.def(aid)
+          blabel = def and def.label or tostring(aid or "Button")
+        end
+        table.insert(editorChildren, ui.row({ key = "panelbtn-row-" .. tostring(i), gap = 4, align = "center" }, {
+          ui.button({ key = "panelbtn-name-" .. tostring(i), text = blabel, variant = "ghost", contentAlign = "start", flexGrow = 1, enabled = false }),
+          ui.button({ key = "panelbtn-del-" .. tostring(i), text = "X", variant = "ghost", tooltip = "Remove button", onClick = function()
+            removePanelButton(i)
           end }),
         }))
       end
-    else
-      table.insert(menuChildren, ui.button({ key = "place-edit-btn", text = "Edit", variant = "ghost", glyph = "pencil", contentAlign = "start", onClick = function()
-        placesEditing = true
-        render()
+      table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
+        ui.select({ key = "new-panel-action", options = actionLabels, selectedIndex = editorDraft.panelActionIdx, controlSize = "sm", onChange = function(value)
+          editorDraft.panelActionIdx = tonumber(value) or 0
+          render()
+        end }),
+        ui.button({ text = "+ Add action", variant = "ghost", onClick = function()
+          local def = ActionTiles.defs[editorDraft.panelActionIdx + 1]
+          if def then addPanelAction(def.id) end
+        end }),
+      }))
+      table.insert(editorChildren, ui.input({ key = "newpanelcmd-label", value = editorDraft.panelCmdLabel, placeholder = "Button label", onChange = function(v) editorDraft.panelCmdLabel = tostring(v or "") end }))
+      table.insert(editorChildren, ui.input({ key = "newpanelcmd-text", value = editorDraft.panelCmdText, placeholder = "Command or URL", onChange = function(v) editorDraft.panelCmdText = tostring(v or "") end }))
+      table.insert(editorChildren, ui.button({ text = "+ Add command", variant = "ghost", onClick = function()
+        addPanelCmd(editorDraft.panelCmdLabel, editorDraft.panelCmdText)
       end }))
+    if selectedCell >= 1 and selectedCell <= totalCells() then
+      local sv = cells[selectedCell]
+      if type(sv) == "table" and not isSkipCell(sv) then
+        local kindTitle = ({ app = "App tile", folder = "Folder", separator = "Separator", action = "Action tile", cmd = "Command tile" })[sv.kind] or "Tile"
+        table.insert(editorChildren, ui.separator({ thickness = 1, color = "outline_variant/0.4" }))
+        table.insert(editorChildren, ui.label({ text = kindTitle, fontSize = 12, fontWeight = "bold", color = "on_surface/0.7" }))
+        table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
+          ui.input({ key = "rename-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.label or "", placeholder = "Name", flexGrow = 1, onChange = "onTileRenameChange" }),
+          ui.button({ text = "Rename", variant = "ghost", onClick = function() renameSelectedCell() end }),
+        }))
+        if isSizedTile(sv) then
+          table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
+            ui.button({ text = "S", variant = "ghost", tooltip = "Small 1x1", onClick = function() setSelectedCellSize("small") end }),
+            ui.button({ text = "W", variant = "ghost", tooltip = "Wide 2x1", onClick = function() setSelectedCellSize("wide") end }),
+            ui.button({ text = "L", variant = "ghost", tooltip = "Large 2x2", onClick = function() setSelectedCellSize("large") end }),
+          }))
+        end
+        if sv.kind == "folder" then
+          table.insert(editorChildren, ui.button({ text = "Open folder", variant = "ghost", onClick = function() openFolderAt(selectedCell) end }))
+        end
+        if sv.kind == "separator" then
+          table.insert(editorChildren, ui.button({ text = "Add row to section", variant = "ghost", onClick = function()
+            local _, secEnd = sectionBoundsForSeparator(selectedCell)
+            insertRowsAt(secEnd, 1)
+            pcall(function() saveGrid() end)
+            render()
+          end }))
+        end
+        if sv.kind == "app" then
+          local p = appPath({ id = sv.id }) or tostring(sv.id)
+          table.insert(editorChildren, ui.label({ text = p, fontSize = 10, color = "on_surface/0.6", maxLines = 2 }))
+          table.insert(editorChildren, ui.input({ key = "icon-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.icon or "", placeholder = "Icon path (optional)", onChange = "onTileIconChange" }))
+          table.insert(editorChildren, ui.input({ key = "args-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.args or "", placeholder = "Launch args", onChange = "onTileArgsChange" }))
+          table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
+            ui.button({ text = "Apply", variant = "ghost", onClick = function() applySelectedIconArgs() end }),
+            ui.button({ text = "Open location", variant = "ghost", onClick = function() openSelectedLocation() end }),
+          }))
+        end
+        if sv.kind == "action" then
+          local curIdx = 0
+          for i, def in ipairs(ActionTiles.defs) do
+            if def.id == sv.action then curIdx = i - 1; break end
+          end
+          table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
+            ui.label({ text = "Action", fontSize = 11, color = "on_surface/0.7" }),
+            ui.select({ key = "tile-action-" .. tostring(selectedCell), options = actionLabels, selectedIndex = curIdx, flexGrow = 1, controlSize = "sm", onChange = function(value)
+              local def = ActionTiles.defs[(tonumber(value) or 0) + 1]
+              if def then
+                sv.action = def.id
+                pcall(function() saveGrid() end)
+              end
+              render()
+            end }),
+          }))
+        end
+        if sv.kind == "cmd" then
+          table.insert(editorChildren, ui.input({ key = "cmd-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = editCmdText, placeholder = "Command or URL", onChange = function(v) editCmdText = tostring(v or "") end }))
+          table.insert(editorChildren, ui.button({ text = "Apply command", variant = "ghost", onClick = function()
+            local c = trim(editCmdText)
+            if c == "" then
+              pcall(function() noctalia.notify("Metro", "Enter a command or URL") end)
+              return
+            end
+            sv.cmd = c
+            pcall(function() saveGrid() end)
+            render()
+          end }))
+        end
+        if sv.kind == "action" or sv.kind == "cmd" then
+          table.insert(editorChildren, ui.input({ key = "tileicon-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.icon or "", placeholder = "Icon path (optional)", onChange = "onTileIconChange" }))
+          table.insert(editorChildren, ui.button({ text = "Apply icon", variant = "ghost", onClick = function()
+            sv.icon = trim(editIconText)
+            pcall(function() saveGrid() end)
+            render()
+          end }))
+        end
+        table.insert(editorChildren, ui.button({ text = "Remove tile", variant = "ghost", onClick = function() removeSelectedCell() end }))
+      end
     end
-    -- True overlay: wrapper and outer menu occupy 1px of layout height
-    -- (so content does not shrink), while the inner filled box paints at
-    -- its natural height, translated up to sit above the footer. The
-    -- host hit-tests painted positions, so clicks land on the menu.
-    local menuH = scrollH + (placesAdding and 170 or 94)
-    local placesMenuInner = ui.column({ key = "places-menu-inner", gap = 4, width = 280, padding = 6, radius = 8, fill = "surface_container/0.95", border = "outline_variant/0.5", borderWidth = 1 }, menuChildren)
-    local placesMenu = ui.column({ key = "places-menu", width = 280, height = 1, translateY = -menuH }, { placesMenuInner })
-    table.insert(mainChildren, ui.row({ key = "places-menu-row", gap = 0, paddingH = 8, paddingV = 0, height = 1, align = "start" }, {
-      ui.spacer({ key = "places-menu-spacer-l", flexGrow = 6 }),
-      placesMenu,
-      ui.spacer({ key = "places-menu-spacer-r", flexGrow = 3 }),
-    }))
+    else
+      -- User panel: identity header (avatar, display name, user@host,
+      -- uptime) over grouped session actions, Windows Start style.
+      local me = metroUserInfo()
+      table.insert(editorChildren, ui.row({ gap = 10, align = "center" }, {
+        me.avatar and ui.image({ path = me.avatar, width = 52, height = 52, radius = 26, fit = "cover" })
+          or ui.glyph({ name = "user", size = 40, color = "primary" }),
+        ui.column({ gap = 2, flexGrow = 1 }, {
+          ui.label({ text = me.name ~= "" and me.name or "User", fontSize = 16, fontWeight = "bold", maxLines = 1 }),
+          ui.label({ text = (me.user ~= "" and me.user or "") .. ((me.user ~= "" and me.host ~= "") and ("@" .. me.host) or ""), fontSize = 11, color = "on_surface/0.6", maxLines = 1 }),
+          ui.label({ text = me.uptime ~= "" and ("Up " .. me.uptime) or "", fontSize = 11, color = "on_surface/0.6", maxLines = 1 }),
+        }),
+      }))
+      ccPanelButtons(editorChildren)
+      -- Library: the old footer contents (count, hidden toggle, scan
+      -- foldout, duplicates, places) live here now that the footer is gone.
+      table.insert(editorChildren, ui.label({ text = "Library", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7" }))
+      table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
+        ui.label({ key = "apps-count", text = tostring(#apps) .. " apps", fontSize = 10, color = "on_surface/0.5", flexGrow = 1 }),
+        ui.button({ key = "toggle-hidden", glyph = showHidden and "eye-off" or "eye", variant = "ghost", glyphSize = 16, tooltip = showHidden and "Hide hidden" or "Show hidden", onClick = function() toggleShowHidden() end }),
+      }))
+      table.insert(editorChildren, ui.button({ key = "scan-toggle", glyph = scanFoldoutOpen and "chevron-right" or "chevron-left", text = "Scan", variant = "ghost", glyphSize = 14, contentAlign = "start", tooltip = "Scan options", onClick = function() scanFoldoutOpen = not scanFoldoutOpen; render() end }))
+      if scanFoldoutOpen then
+        table.insert(editorChildren, ui.button({ key = "scan-apps", text = scanAppsText, variant = "ghost", contentAlign = "start", enabled = cooldownLeft <= 0, tooltip = "Rescan apps", onClick = "rescanApps" }))
+        if detectGameLauncher() then
+          table.insert(editorChildren, ui.button({ key = "scan-games", text = scanGamesText, variant = "ghost", contentAlign = "start", enabled = gameCooldownLeft <= 0 and not gameScanRequested and not scanRequested, tooltip = "Scan games via Game Launcher", onClick = function() onScanGamesClick() end }))
+        end
+      end
+      table.insert(editorChildren, ui.button({ key = "remove-duplicates", text = dupeText, variant = "ghost", contentAlign = "start", tooltip = "Hide duplicate entries, preferring Steam games", onClick = function() removeDuplicates() end }))
+      -- Places live inline in the third column now (no dropdown/overlay).
+      -- Built-in XDG places are fixed; custom shortcuts can be
+      -- added/removed in Edit mode (persisted in places.json).
+      table.insert(editorChildren, ui.label({ key = "places-title", text = "Places", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7" }))
+      do
+        local allPlaces = allPlacesList()
+        for _, place in ipairs(allPlaces) do
+          local p = place
+          if placesEditing and p.customIndex then
+            table.insert(editorChildren, ui.row({ key = "place-row-" .. tostring(p.customIndex), gap = 4, align = "center" }, {
+              ui.button({ key = "place-open-" .. tostring(p.customIndex), text = p.label, variant = "ghost", glyph = "folder", contentAlign = "start", flexGrow = 1, enabled = false, tooltip = p.path }),
+              ui.button({ key = "place-remove-" .. tostring(p.customIndex), text = "X", variant = "ghost", tooltip = "Remove shortcut", onClick = function()
+                removeCustomPlace(p.customIndex)
+                render()
+              end }),
+            }))
+          else
+            table.insert(editorChildren, ui.button({ key = "place-" .. (p.customIndex and ("c" .. tostring(p.customIndex)) or p.label), text = p.label, variant = "ghost", glyph = "folder", contentAlign = "start", enabled = not placesEditing, tooltip = p.path, onClick = function() openPlace(p.path) end }))
+          end
+        end
+        if placesEditing then
+          if placesAdding then
+            table.insert(editorChildren, ui.input({ key = "place-label-" .. tostring(placeDraftSeq), value = placeDraftLabel, placeholder = "Name (optional)", flexGrow = 1, height = 32, focus = true, onChange = function(v) placeDraftLabel = tostring(v or "") end }))
+            table.insert(editorChildren, ui.input({ key = "place-path-" .. tostring(placeDraftSeq), value = placeDraftPath, placeholder = "Folder path (e.g. ~/Projects)", flexGrow = 1, height = 32, onChange = function(v) placeDraftPath = tostring(v or "") end }))
+            table.insert(editorChildren, ui.row({ key = "place-add-actions", gap = 6, align = "center" }, {
+              ui.button({ key = "place-save", text = "Save", variant = "primary", flexGrow = 1, onClick = function()
+                if addCustomPlace(placeDraftLabel, placeDraftPath) then
+                  placesAdding = false
+                  placeDraftLabel = ""
+                  placeDraftPath = ""
+                  placeDraftSeq = placeDraftSeq + 1
+                end
+                render()
+              end }),
+              ui.button({ key = "place-add-cancel", text = "Cancel", variant = "ghost", onClick = function()
+                placesAdding = false
+                placeDraftLabel = ""
+                placeDraftPath = ""
+                placeDraftSeq = placeDraftSeq + 1
+                render()
+              end }),
+            }))
+          else
+            table.insert(editorChildren, ui.row({ key = "places-edit-row", gap = 6, align = "center" }, {
+              ui.button({ key = "place-add-btn", text = "+ Add shortcut", variant = "ghost", contentAlign = "start", flexGrow = 1, onClick = function()
+                placesAdding = true
+                placeDraftSeq = placeDraftSeq + 1
+                render()
+              end }),
+              ui.button({ key = "place-edit-done", text = "Done", variant = "ghost", onClick = function()
+                placesEditing = false
+                render()
+              end }),
+            }))
+          end
+        else
+          table.insert(editorChildren, ui.button({ key = "place-edit-btn", text = "Edit", variant = "ghost", glyph = "pencil", contentAlign = "start", onClick = function()
+            placesEditing = true
+            render()
+          end }))
+        end
+      end
+    end
+    -- Column-local footer: edit toggle plus power menu + settings icon
+    -- buttons, always visible in both user-panel and editor modes.
+    editor = ui.column({ key = "tile-editor", gap = 0, width = 300, padding = 14 }, {
+      ui.scroll({ key = "tile-editor-scroll", flexGrow = 1 }, { ui.column({ gap = 10 }, editorChildren) }),
+      ui.separator({ thickness = 1, color = "outline_variant/0.4", spacing = 4 }),
+      ui.row({ gap = 8, align = "center", justify = "space_between", paddingV = 4 }, {
+        ui.button({ key = "footer-edit", glyph = "pencil", variant = "ghost", tooltip = editorDraft.open and "Done editing" or "Edit tiles", onClick = function() editorDraft.open = not editorDraft.open; render() end }),
+        ui.row({ gap = 8, align = "center" }, {
+          ui.button({ key = "settings", glyph = "settings", variant = "ghost", tooltip = "Settings", onClick = function() panel.close(); pcall(function() noctalia.runAsync({"noctalia","msg","settings-open"}) end) end }),
+          ui.button({ key = "power", glyph = "power", variant = "ghost", tooltip = "Power", onClick = function() pcall(function() noctalia.togglePanel("session") end); panel.close() end }),
+        }),
+      }),
+    })
   end
-  table.insert(mainChildren, ui.separator({ thickness = 1, color = "outline_variant/0.4", spacing = 4 }))
-  table.insert(mainChildren, ui.row({ gap = 8, align = "center", justify = "space_between", paddingH = 8, paddingV = 4 }, footerChildren))
 
-  panel.render(ui.column({ padding = 6, flexGrow = 1 }, mainChildren))
+  local right = ui.column({ gap = 10, width = 560, padding = 14 }, rightChildren)
+
+  local mainRowChildren = {
+    left,
+    ui.separator({ orientation = "vertical", thickness = 1, color = "outline_variant/0.4", spacing = 4 }),
+    right,
+  }
+  if editor then
+    table.insert(mainRowChildren, ui.separator({ orientation = "vertical", thickness = 1, color = "outline_variant/0.4", spacing = 4 }))
+    table.insert(mainRowChildren, editor)
+  end
+  local mainChildren = {
+    ui.row({ gap = 0, flexGrow = 1 }, mainRowChildren),
+  }
+
+  panel.render(ui.column({ padding = 6, flexGrow = 1, }, mainChildren))
 end
 
 function onOpen(context)
@@ -3650,7 +4622,8 @@ function onOpen(context)
   selectedIndex = 1
   selectedCell = 0
   editingCell = 0
-  placesOpen = false
+  kbPane = "list"
+  metroUserCache = nil
   placesEditing = false
   placesAdding = false
   placeDraftLabel = ""
@@ -3674,6 +4647,7 @@ function onOpen(context)
   renamingListGroupId = ""
   openListGroupMenuId = ""
   selectedListGroupId = ""
+  editorDraft.open = false
   pcall(function() loadListGroups() end)
   pcall(function() loadCustomPlaces() end)
   pcall(function() loadIconPathCache() end)
