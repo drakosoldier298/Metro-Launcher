@@ -594,7 +594,7 @@ local function normalizeCell(t)
   if type(t) ~= "table" then return false end
   local kind = t.kind or "app"
   if kind == "separator" then
-    return { kind = "separator", label = tostring(t.label or "Group") }
+    return { kind = "separator", label = tostring(t.label or "Group"), collapsed = (t.collapsed == true) }
   end
   if kind == "folder" then
     local items = {}
@@ -1350,6 +1350,12 @@ local function filteredApps()
         score = 40
       elseif contains(a.generic, matchText) then
         score = 20
+      else
+        -- Fuzzy fallback (host scorer): catches typos and transposed
+        -- letters the tiers miss. Fixed tier below every lexical match,
+        -- so a weak fuzzy hit never outranks an id/generic match.
+        local okF, fs = pcall(function() return noctalia.fuzzyScore(lq, nameL) end)
+        if okF and tonumber(fs) then score = 10 end
       end
       if score then table.insert(scored, { app = a, score = score, idx = idx }) end
     end
@@ -2035,7 +2041,8 @@ local function findFirstFreeSlot(size)
   local cs, rs = tileSpan(size)
   for i = 1, totalCells() do
     local r, c = cellRowCol(i)
-    if c + cs - 1 <= gridCols and r + rs - 1 <= gridRows then
+    if c + cs - 1 <= gridCols and r + rs - 1 <= gridRows
+      and not rowInCollapsedSection(r) and not rowInCollapsedSection(r + rs - 1) then
       local ok = true
       for dr = 0, rs - 1 do
         if ok then
@@ -2679,6 +2686,113 @@ local function writeTileSkips(originIndex, size)
   end
 end
 
+-- Compact every section upward, preserving tile order and section
+-- membership. Separators (kept with their flags) pack up with their
+-- sections; trailing fully-empty rows are trimmed. Selection clears
+-- since indexes shift; expanded folders survive (same table refs).
+-- Global: defined after all locals it touches.
+function tidyGrid()
+  local sections = {}
+  local cur = { sep = nil, tiles = {} }
+  local seen = {}
+  local oldPos = {}
+  for r = 1, gridRows do
+    local sepCell = nil
+    for c = 1, gridCols do
+      local cell = cells[cellIndex(r, c)]
+      if type(cell) == "table" and cell.kind == "separator" then sepCell = cell; break end
+    end
+    if sepCell then
+      table.insert(sections, cur)
+      cur = { sep = sepCell, tiles = {} }
+    else
+      for c = 1, gridCols do
+        local idx = cellIndex(r, c)
+        local cell = cells[idx]
+        if type(cell) == "table" and cell.kind ~= "separator" and not isSkipCell(cell) and not seen[cell] then
+          seen[cell] = true
+          oldPos[cell] = idx
+          table.insert(cur.tiles, cell)
+        end
+      end
+    end
+  end
+  table.insert(sections, cur)
+  cells = {}
+  gridRows = 1
+  ensureCells()
+  local maxRow = 0
+  local moved = 0
+  local function placeFresh(t, r0)
+    local sz = tileSizeOf(isSizedTile(t) and t.size or nil)
+    local cs, rs = tileSpan(sz)
+    while true do
+      for rr = r0, gridRows do
+        if rr + rs - 1 <= gridRows then
+          for cc = 1, gridCols - cs + 1 do
+            local idx = cellIndex(rr, cc)
+            if spanFreeFor(idx, cs, rs, nil) then
+              cells[idx] = t
+              writeTileSkips(idx, sz)
+              if rr + rs - 1 > maxRow then maxRow = rr + rs - 1 end
+              if idx ~= oldPos[t] then moved = moved + 1 end
+              return idx
+            end
+          end
+        end
+      end
+      gridRows = gridRows + 1
+      ensureCells()
+    end
+  end
+  for _, sec in ipairs(sections) do
+    local secStart = maxRow + 1
+    if sec.sep then
+      if secStart > gridRows then gridRows = secStart; ensureCells() end
+      cells[cellIndex(secStart, 1)] = sec.sep
+      maxRow = secStart
+      secStart = secStart + 1
+    end
+    for _, t in ipairs(sec.tiles) do
+      placeFresh(t, secStart)
+    end
+  end
+  if maxRow < 1 then maxRow = 1 end
+  gridRows = maxRow
+  ensureCells()
+  selectedCell = 0
+  editingCell = 0
+  if moved == 0 then
+    pcall(function() noctalia.notify("Metro", "Already tidy") end)
+  else
+    pcall(function() saveGrid() end)
+    pcall(function() noctalia.notify("Metro", "Tidied " .. tostring(moved) .. " tiles") end)
+  end
+  render()
+end
+
+-- Separator at row r, or nil. Sections are row-based: any separator
+-- cell in the row marks the whole row as a separator row.
+function separatorAtRow(r)
+  if r < 1 or r > gridRows then return nil end
+  for c = 1, gridCols do
+    local cell = cells[cellIndex(r, c)]
+    if type(cell) == "table" and cell.kind == "separator" then return cell end
+  end
+  return nil
+end
+
+-- True when row r is strictly inside a collapsed section (not on a
+-- separator row itself). Hidden rows render nothing and are skipped by
+-- keyboard nav and implicit placement.
+function rowInCollapsedSection(r)
+  for sr = r - 1, 1, -1 do
+    local sep = separatorAtRow(sr)
+    if sep then return sep.collapsed == true end
+  end
+  return false
+end
+
 -- Section bounds for a separator at sepIndex: rows after its row, up
 -- to (not including) the next separator row or the grid end.
 local function sectionBoundsForSeparator(sepIndex)
@@ -2694,6 +2808,73 @@ local function sectionBoundsForSeparator(sepIndex)
     if hasSep then endRow = r; break end
   end
   return startRow, endRow
+end
+
+-- Collapse-all / expand-all: one toggle for every section. Collapsing
+-- moves the selection out of hidden rows and drops any open folder
+-- expansion; expanding needs no fixups. Single save, single render.
+function toggleAllSections()
+  local seps = {}
+  for i = 1, totalCells() do
+    local v = cells[i]
+    if type(v) == "table" and v.kind == "separator" then table.insert(seps, i) end
+  end
+  if #seps == 0 then return end
+  local allCollapsed = true
+  for _, si in ipairs(seps) do
+    if cells[si].collapsed ~= true then allCollapsed = false; break end
+  end
+  local target = not allCollapsed
+  for _, si in ipairs(seps) do cells[si].collapsed = target end
+  if target then
+    if selectedCell >= 1 and selectedCell <= totalCells() then
+      local r = cellRowCol(selectedCell)
+      if rowInCollapsedSection(r) then
+        for sr = r, 1, -1 do
+          local sv = separatorAtRow(sr)
+          if sv then
+            for i = 1, totalCells() do
+              if cells[i] == sv then selectedCell = i; break end
+            end
+            break
+          end
+        end
+      end
+    end
+    editingCell = 0
+    expandedFolderRef = nil
+  end
+  pcall(function() saveGrid() end)
+  render()
+end
+
+-- Flip a section's collapsed flag. Selection/expansion inside the
+-- section move to the separator so nothing points at hidden rows.
+function toggleSeparatorCollapse(index)
+  local v = cells[index]
+  if type(v) ~= "table" or v.kind ~= "separator" then return end
+  v.collapsed = not v.collapsed
+  if v.collapsed then
+    local startRow, endRow = sectionBoundsForSeparator(index)
+    local selRow = cellRowCol(selectedCell)
+    if selectedCell >= 1 and selRow >= startRow and selRow < endRow then
+      selectedCell = index
+      editingCell = 0
+    end
+    if expandedFolderRef then
+      local found = false
+      for i = 1, totalCells() do
+        if cells[i] == expandedFolderRef then
+          local er = cellRowCol(i)
+          if er >= startRow and er < endRow then found = true end
+          break
+        end
+      end
+      if found then expandedFolderRef = nil end
+    end
+  end
+  pcall(function() saveGrid() end)
+  render()
 end
 
 local function findSlotInSection(startRow, endRow, spanCols, spanRows, ignoreIndex)
@@ -2807,6 +2988,29 @@ function onSectionInsertDrop(payload, value, dragType)
     if hasSep then endRow = r; break end
   end
   local p = tostring(payload or "")
+  local groupInsertId = string.match(p, "^listgroup:(.+)$")
+  if groupInsertId then
+    -- A list group dropped on the insert zone becomes a folder tile at
+    -- the section start.
+    local gid = tostring(groupInsertId or "")
+    local g = nil
+    for _, gg in ipairs(listGroups) do
+      if tostring(gg.id or "") == gid then g = gg; break end
+    end
+    if g and g.appIds and #g.appIds > 0 then
+      local items = folderItemsForAppIds(g.appIds)
+      if #items > 0 then
+        local folder = { kind = "folder", label = tostring(g.name or "Group"), size = "small", items = items }
+        selectedCell = insertTileAtSectionStart(folder, nil, "small", startRow, endRow)
+        editingCell = 0
+        pcall(function() saveGrid() end)
+        render()
+        return
+      end
+    end
+    pcall(function() noctalia.notify("Metro", "Group is empty") end)
+    return
+  end
   local fpInsert = string.match(p, "^fitem:(%d+)$")
   if fpInsert then
     local srcFolder = expandedFolderRef or openFolderRef
@@ -2843,6 +3047,76 @@ function onTileDrop(payload, value, dragType)
   if not to or to < 1 or to > totalCells() then return end
   local dt = tostring(dragType or "")
 
+  -- Dragging a list group onto the grid creates a folder tile from its
+  -- apps, named after the group.
+  local groupDragId = string.match(tostring(payload or ""), "^listgroup:(.+)$")
+  if groupDragId or dt == "listgroup" then
+    local gid = tostring(groupDragId or payload or "")
+    local g = nil
+    for _, gg in ipairs(listGroups) do
+      if tostring(gg.id or "") == gid then g = gg; break end
+    end
+    if not g or not g.appIds or #g.appIds == 0 then
+      pcall(function() noctalia.notify("Metro", "Group is empty") end)
+      return
+    end
+    local items = folderItemsForAppIds(g.appIds)
+    if #items == 0 then
+      pcall(function() noctalia.notify("Metro", "Group has no placeable apps") end)
+      return
+    end
+    local destCell = cells[to]
+    if type(destCell) == "table" and destCell.kind == "folder" then
+      -- File the group's apps into the target folder (skip dupes).
+      local dItems = destCell.items
+      if type(dItems) ~= "table" then dItems = {}; destCell.items = dItems end
+      local have = {}
+      for _, it in ipairs(dItems) do
+        if type(it) == "table" and it.id then have[tostring(it.id)] = true end
+      end
+      for _, it in ipairs(items) do
+        if not have[tostring(it.id)] then table.insert(dItems, it); have[tostring(it.id)] = true end
+      end
+      selectedCell = to
+      editingCell = 0
+      pcall(function() saveGrid() end)
+      render()
+      return
+    end
+    local folder = { kind = "folder", label = tostring(g.name or "Group"), size = "small", items = items }
+    if type(destCell) == "table" and destCell.kind == "separator" then
+      if destCell.collapsed == true then destCell.collapsed = false end
+      local startRow, endRow = sectionBoundsForSeparator(to)
+      local slot = findSlotInSection(startRow, endRow, 1, 1, nil)
+      if not slot then
+        insertRowsAt(endRow, 1)
+        slot = cellIndex(endRow, 1)
+      end
+      cells[slot] = folder
+      selectedCell = slot
+    elseif canPlaceAppAt(to, "small") and spanFreeFor(to, 1, 1, nil) then
+      cells[to] = folder
+      selectedCell = to
+    else
+      local idx = findFirstFreeSlot("small")
+      if not idx then
+        gridRows = gridRows + 1
+        ensureCells()
+        idx = findFirstFreeSlot("small")
+      end
+      if not idx then
+        pcall(function() noctalia.notify("Metro", "No room for a folder tile") end)
+        return
+      end
+      cells[idx] = folder
+      selectedCell = idx
+    end
+    editingCell = 0
+    pcall(function() saveGrid() end)
+    render()
+    return
+  end
+
   -- Dragging a folder item (from the inline expansion or folder view)
   -- onto the main grid moves it out of its folder.
   local fpDrag = string.match(tostring(payload or ""), "^fitem:(%d+)$")
@@ -2867,7 +3141,9 @@ function onTileDrop(payload, value, dragType)
     end
     if type(destCell) == "table" and destCell.kind == "separator" then
       -- Like tiles: first fitting free slot in the section, or appended
-      -- at the section end (new row inserted there).
+      -- at the section end (new row inserted there). Opens collapsed
+      -- sections first so the item lands somewhere visible.
+      if destCell.collapsed == true then destCell.collapsed = false end
       local sz0 = tileSizeOf(item.size)
       local cs0, rs0 = tileSpan(sz0)
       local startRow, endRow = sectionBoundsForSeparator(to)
@@ -2952,6 +3228,9 @@ function onTileDrop(payload, value, dragType)
     -- left of the section's first tile (onSectionInsertDrop).
     local destCell = cells[to]
     if isSizedTile(src) and type(destCell) == "table" and destCell.kind == "separator" then
+      -- Dropping onto a collapsed section opens it first, so the tile
+      -- lands somewhere visible.
+      if destCell.collapsed == true then destCell.collapsed = false end
       local startRow, endRow = sectionBoundsForSeparator(to)
       local slot = findSlotInSection(startRow, endRow, spanCols, spanRows, from)
       src.size = size
@@ -3035,6 +3314,8 @@ function onTileDrop(payload, value, dragType)
       return
     end
     if type(destCell) == "table" and destCell.kind == "separator" then
+      -- Dropping onto a collapsed section opens it first.
+      if destCell.collapsed == true then destCell.collapsed = false end
       local startRow, endRow = sectionBoundsForSeparator(to)
       local slot = findSlotInSection(startRow, endRow, 1, 1, nil)
       if not slot then
@@ -3136,6 +3417,166 @@ function copyListAppPath()
   local p = appPath({ id = id }) or id
   pcall(function() noctalia.copyToClipboard(p, "text/plain") end)
   pcall(function() noctalia.notify("Metro", "Copied: " .. p) end)
+end
+
+-- Tile every visible search result that isn't already on the grid
+-- (skips the `>` command row). Results are capped by max_results, so
+-- this always fits in one callback: one save, one render.
+-- Every game in the library (respects the hidden toggle). Shared source
+-- for the bulk games actions. Global (not local) for the chunk budget.
+function collectAllGames()
+  local out = {}
+  for _, a in ipairs(apps) do
+    if type(a) == "table" and SearchScope.source(a) == "game"
+      and (showHidden or not isHiddenApp(a.id)) then
+      table.insert(out, a)
+    end
+  end
+  return out
+end
+
+-- Folder items for a list of app ids (skips unknown ids). Shared by
+-- bulk-folder and group-drag folder creation. Global for the chunk budget.
+function folderItemsForAppIds(ids)
+  local items = {}
+  for _, id in ipairs(ids or {}) do
+    id = tostring(id or "")
+    if id ~= "" and appById(id) then
+      table.insert(items, { kind = "app", id = id, label = "", size = "small", icon = coverIconFor(id) })
+    end
+  end
+  return items
+end
+
+-- Move every game into a "Games" list group (find-or-create by name).
+-- Membership is exclusive, so games are pulled out of other groups.
+-- One save, one render.
+function addGamesToGroup()
+  local games = collectAllGames()
+  if #games == 0 then
+    pcall(function() noctalia.notify("Metro", "No games found - run Scan games first") end)
+    return
+  end
+  local g = nil
+  for _, gg in ipairs(listGroups) do
+    if lower(tostring(gg.name or "")) == "games" then g = gg; break end
+  end
+  if not g then
+    g = createListGroup()
+    g.name = "Games"
+  end
+  local have = {}
+  for _, id in ipairs(g.appIds or {}) do have[id] = true end
+  local added, skipped = 0, 0
+  for _, a in ipairs(games) do
+    local id = tostring(a.id or "")
+    if id == "" or have[id] then
+      skipped = skipped + 1
+    else
+      for _, og in ipairs(listGroups) do
+        if og ~= g then
+          local kept = {}
+          for _, mid in ipairs(og.appIds or {}) do
+            if mid ~= id then table.insert(kept, mid) end
+          end
+          og.appIds = kept
+        end
+      end
+      table.insert(g.appIds, id)
+      have[id] = true
+      added = added + 1
+    end
+  end
+  pcall(function() saveListGroups() end)
+  render()
+  if skipped > 0 then
+    pcall(function() noctalia.notify("Metro", tostring(added) .. " games grouped, " .. tostring(skipped) .. " already there") end)
+  else
+    pcall(function() noctalia.notify("Metro", tostring(added) .. " games grouped") end)
+  end
+end
+
+-- Tile every game inside one "Games" folder tile. Games already placed
+-- anywhere (grid or folders) are skipped with a count.
+function addGamesAsFolderTile()
+  local games = collectAllGames()
+  if #games == 0 then
+    pcall(function() noctalia.notify("Metro", "No games found - run Scan games first") end)
+    return
+  end
+  local tiled = SearchScope.tiled()
+  local items = {}
+  local skipped = 0
+  for _, a in ipairs(games) do
+    local id = tostring(a.id or "")
+    if id == "" or tiled[id] then
+      skipped = skipped + 1
+    else
+      table.insert(items, { kind = "app", id = id, label = "", size = "small", icon = coverIconFor(id) })
+    end
+  end
+  if #items == 0 then
+    pcall(function() noctalia.notify("Metro", "All games are already placed") end)
+    return
+  end
+  local idx = findFirstFreeSlot("small")
+  if not idx then
+    gridRows = gridRows + 1
+    ensureCells()
+    idx = findFirstFreeSlot("small")
+  end
+  if not idx then
+    pcall(function() noctalia.notify("Metro", "No room for a folder tile") end)
+    return
+  end
+  cells[idx] = { kind = "folder", label = "Games", size = "small", items = items }
+  selectedCell = idx
+  editingCell = 0
+  kbPane = "grid"
+  pcall(function() saveGrid() end)
+  render()
+  if skipped > 0 then
+    pcall(function() noctalia.notify("Metro", tostring(#items) .. " games in folder, " .. tostring(skipped) .. " already placed") end)
+  else
+    pcall(function() noctalia.notify("Metro", tostring(#items) .. " games in folder") end)
+  end
+end
+
+function addResultsToTiles()
+  local r = filteredApps()
+  if #r == 0 then return end
+  local tiled = SearchScope.tiled()
+  local added, skipped = 0, 0
+  for _, app in ipairs(r) do
+    local id = tostring((type(app) == "table" and app.id) or "")
+    if id == "" or (type(app) == "table" and app.kind == "cmdrun") or tiled[id] then
+      skipped = skipped + 1
+    else
+      local idx = findFirstFreeSlot("small")
+      if not idx then
+        gridRows = gridRows + 1
+        ensureCells()
+        idx = findFirstFreeSlot("small")
+      end
+      if idx and placeAppAt(idx, id, "small") then
+        local cv = cells[idx]
+        if type(cv) == "table" then
+          local cover = coverIconFor(id)
+          if cover ~= "" then cv.icon = cover end
+        end
+        selectedCell = idx
+        added = added + 1
+      else
+        skipped = skipped + 1
+      end
+    end
+  end
+  if added > 0 then pcall(function() saveGrid() end) end
+  if skipped > 0 then
+    pcall(function() noctalia.notify("Metro", tostring(added) .. " added, " .. tostring(skipped) .. " already placed") end)
+  end
+  kbPane = "grid"
+  render()
 end
 
 function addListAppToTiles()
@@ -3272,8 +3713,15 @@ end
 function gridSelectable(idx)
   if idx < 1 or idx > totalCells() then return false end
   local v = cells[idx]
-  if v == nil or v == false then return true end
+  if v == nil or v == false then
+    -- Empty slots in collapsed sections are hidden, not selectable.
+    local r = math.floor((idx - 1) / gridCols) + 1
+    if rowInCollapsedSection(r) then return false end
+    return true
+  end
   if isSkipCell(v) then return false end
+  local r = math.floor((idx - 1) / gridCols) + 1
+  if rowInCollapsedSection(r) then return false end
   return true
 end
 
@@ -3480,6 +3928,7 @@ local function makeCell(index)
     local sepProps = { key = "sep-" .. tostring(index), gap = 8, align = "center", paddingH = 6, paddingV = 4, radius = 6 }
     if isSel then sepProps.fill = fillToken("primary", 0.12) end
     local sepRow = ui.row(sepProps, {
+      ui.button({ key = "sep-toggle-" .. tostring(index), glyph = (v.collapsed == true) and "chevron-right" or "chevron-down", variant = "ghost", glyphSize = 14, width = 22, height = 22, tooltip = (v.collapsed == true) and "Expand section" or "Collapse section", onClick = function() toggleSeparatorCollapse(index) end }),
       ui.dragSource({ dragType = "tile", payload = "tile:" .. tostring(index), flexGrow = 1, tooltip = "Edit group", onClick = function() selectedCell = index; kbPane = "grid"; selectedListGroupId = ""; editingCell = 0; render() end }, {
         ui.row({ gap = 8, align = "center", flexGrow = 1 }, {
           ui.label({ text = (v.label ~= "" and v.label or "Group"), fontSize = 12, fontWeight = "bold", color = "on_surface/0.8" }),
@@ -3488,7 +3937,7 @@ local function makeCell(index)
       }),
       makeDotsButton(index, v),
     })
-    return ui.dropZone({ accepts = {"app","tile","folderitem"}, value = tostring(index), onDrop = "onTileDrop", direction = "row", flexGrow = 1 }, { sepRow })
+    return ui.dropZone({ accepts = {"app","tile","folderitem","listgroup"}, value = tostring(index), onDrop = "onTileDrop", direction = "row", flexGrow = 1 }, { sepRow })
   end
 
   if type(v) == "table" and v.kind == "folder" then
@@ -3560,7 +4009,7 @@ local function makeCell(index)
         makeDotsButton(index, v, -6, -6),
       }),
     })
-    return ui.dropZone({ accepts = {"app", "tile", "folderitem"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, { tile })
+    return ui.dropZone({ accepts = {"app", "tile", "folderitem", "listgroup"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, { tile })
   end
 
   if type(v) == "table" and v.kind == "app" then
@@ -3618,7 +4067,7 @@ local function makeCell(index)
         makeDotsButton(index, v, -6, -6),
       }),
     })
-    return ui.dropZone({ accepts = {"app","tile","folderitem"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, { tile })
+    return ui.dropZone({ accepts = {"app","tile","folderitem","listgroup"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, { tile })
   end
 
   if type(v) == "table" and (v.kind == "action" or v.kind == "cmd") then
@@ -3678,7 +4127,7 @@ local function makeCell(index)
         makeDotsButton(index, v, -6, -6),
       }),
     })
-    return ui.dropZone({ accepts = {"app","tile","folderitem"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, { tile })
+    return ui.dropZone({ accepts = {"app","tile","folderitem","listgroup"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, { tile })
   end
 
   -- empty slot
@@ -3690,7 +4139,7 @@ local function makeCell(index)
     border = showSlot and "outline_variant/0.15" or "outline_variant/0.01",
     borderWidth = 1,
   })
-  return ui.dropZone({ accepts = {"app","tile","folderitem"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, {
+  return ui.dropZone({ accepts = {"app","tile","folderitem","listgroup"}, value = tostring(index), onDrop = "onTileDrop", direction = "column" }, {
     ui.dragSource({ dragType = "tile", payload = "tile:" .. tostring(index), onClick = function() selectedCell = index; kbPane = "grid"; selectedListGroupId = ""; editingCell = 0; render() end }, { box })
   })
 end
@@ -3841,7 +4290,7 @@ local function makeListGroupHeader(group, visibleCount)
     ui.label({ text = tostring(visibleCount), fontSize = 10, color = "on_surface/0.6" }),
   })
   if group then
-    table.insert(children, ui.dragSource({ dragType = "listgroup", payload = "listgroup:" .. gid, flexGrow = 1, tooltip = group.name .. " (drag to rearrange)", onClick = function()
+    table.insert(children, ui.dragSource({ dragType = "listgroup", payload = "listgroup:" .. gid, flexGrow = 1, tooltip = group.name .. " (drag to grid = folder tile)", onClick = function()
       if selectedListGroupId == gid then selectedListGroupId = "" else selectedListGroupId = gid end
       selectedCell = 0
       editingCell = 0
@@ -4092,6 +4541,11 @@ function render()
         render()
       end }),
     })
+  elseif #results > 0 and not (results[1] and results[1].kind == "cmdrun") then
+    leftChildren[3] = ui.row({ gap = 6, align = "center" }, {
+      ui.label({ text = "Search results" .. (SearchScope.scope and (" · " .. SearchScope.scope .. (SearchScope.arg ~= "" and ":" .. SearchScope.arg or "")) or "") .. " (" .. tostring(#results) .. ")", fontSize = 11, color = "on_surface/0.6", flexGrow = 1 }),
+      ui.button({ text = "+ Tiles", variant = "ghost", tooltip = "Tile all results (skips placed)", onClick = function() addResultsToTiles() end }),
+    })
   end
 
   if listSelectedAppId ~= "" then
@@ -4229,7 +4683,7 @@ function render()
         if not (type(firstCell) == "table" and firstCell.kind == "separator") then
           local _, zoneH = tileDimsFor("small")
           currentRowSectionStart = true
-          table.insert(rowChildren, ui.dropZone({ key = "section-insert-" .. tostring(r), accepts = {"app", "tile", "folderitem"}, value = "insert:" .. tostring(r), onDrop = "onSectionInsertDrop", direction = "row", width = 0, height = zoneH, expandOnDrag = true, hitSlop = 32 }))
+          table.insert(rowChildren, ui.dropZone({ key = "section-insert-" .. tostring(r), accepts = {"app", "tile", "folderitem", "listgroup"}, value = "insert:" .. tostring(r), onDrop = "onSectionInsertDrop", direction = "row", width = 0, height = zoneH, expandOnDrag = true, hitSlop = 32 }))
         end
       end
       local idx = cellIndex(r, c)
@@ -4241,6 +4695,17 @@ function render()
           flushGridRow()
           emitInsertRows()
           table.insert(gridChildren, makeCell(idx))
+          if v.collapsed == true then
+            -- Collapsed section: skip its rows entirely. Jump to the
+            -- next separator row (loop's r+1 lands on it) or past the
+            -- end. The next processed row is always a separator row,
+            -- where the section-start zone is suppressed anyway.
+            local nr = r + 1
+            while nr <= gridRows and not separatorAtRow(nr) do
+              nr = nr + 1
+            end
+            r = nr - 1
+          end
           c = gridCols + 1
         elseif isSizedTile(v) and tileSizeOf(v.size) == "large" then
           -- Band: the large tile plus a stacked column for each column
@@ -4261,7 +4726,9 @@ function render()
             local stack = {}
             local top = makeCell(cellIndex(r, cc))
             if top then table.insert(stack, top) end
-            if r + 1 <= gridRows then
+            -- Bottom row hidden inside a collapsed section: don't render
+            -- its tiles (the top half of the band still shows).
+            if r + 1 <= gridRows and not rowInCollapsedSection(r + 1) then
               local bottom = makeCell(cellIndex(r + 1, cc))
               if bottom then table.insert(stack, bottom) end
               consumedBelow[cellIndex(r + 1, cc)] = true
@@ -4351,15 +4818,29 @@ function render()
   end
   end
 
+  -- Collapse-all toggle state: derived per render, no stored flag.
+  local sepTotal, sepCollapsed = 0, 0
+  for i = 1, totalCells() do
+    local sv = cells[i]
+    if type(sv) == "table" and sv.kind == "separator" then
+      sepTotal = sepTotal + 1
+      if sv.collapsed == true then sepCollapsed = sepCollapsed + 1 end
+    end
+  end
+  local tileToolbarRow = {
+    ui.label({ text = arrangeMode and "Arrange mode" or "Tiles", fontSize = 12, color = "on_surface/0.7", flexGrow = 1 }),
+  }
+  if sepTotal > 0 then
+    table.insert(tileToolbarRow, ui.button({ key = "toggle-all-sections", text = (sepCollapsed == sepTotal) and "Expand all" or "Collapse all", variant = "ghost", tooltip = (sepCollapsed == sepTotal) and "Expand all sections" or "Collapse all sections", onClick = function() toggleAllSections() end }))
+  end
+  table.insert(tileToolbarRow, ui.button({ key = "tidy-grid", text = "Tidy", variant = "destructive", tooltip = "Compact tiles upward, closing gaps. WARNING: EDITS ORDER - tile positions change (relative order kept)", onClick = function() tidyGrid() end }))
+  table.insert(tileToolbarRow, ui.button({ text = (arrangeMode and "Done" or "Arrange"), variant = arrangeMode and "primary" or "ghost", onClick = function() arrangeMode = not arrangeMode; render() end }))
   local rightChildren = {
     ui.row({ gap = 8, align = "center", justify = "space_between" }, {
       ui.label({ text = "Start", fontSize = 28, fontWeight = "light" }),
       ui.label({ text = "Tiles", fontSize = 12, color = "on_surface/0.7" }),
     }),
-    ui.row({ gap = 6, align = "center" }, {
-      ui.label({ text = arrangeMode and "Arrange mode" or "Tiles", fontSize = 12, color = "on_surface/0.7", flexGrow = 1 }),
-      ui.button({ text = (arrangeMode and "Done" or "Arrange"), variant = arrangeMode and "primary" or "ghost", onClick = function() arrangeMode = not arrangeMode; render() end }),
-    }),
+    ui.row({ gap = 6, align = "center" }, tileToolbarRow),
   }
   if folderMode then
     table.insert(rightChildren, ui.row({ gap = 8, align = "center" }, {
@@ -4640,9 +5121,11 @@ function render()
       if detectGameLauncher() then
         table.insert(footerChildren, ui.button({ key = "scan-games", text = scanGamesText, variant = "ghost", contentAlign = "end", enabled = gameCooldownLeft <= 0 and not gameScanRequested and not scanRequested, tooltip = "Scan games via Game Launcher", onClick = function() onScanGamesClick() end }))
       end
+      table.insert(footerChildren, ui.button({ key = "bulk-games-group", text = "Games to group", variant = "ghost", contentAlign = "end", tooltip = "Move all games into a Games list group", onClick = function() addGamesToGroup() end }))
+      table.insert(footerChildren, ui.button({ key = "bulk-games-folder", text = "Games as folder", variant = "ghost", contentAlign = "end", tooltip = "Tile all games inside one Games folder", onClick = function() addGamesAsFolderTile() end }))
     end
     table.insert(footerChildren, ui.row({ gap = 8, align = "center", justify = "end", paddingV = 4 }, {
-      ui.button({ key = "scan-toggle", glyph = scanFoldoutOpen and "chevron-right" or "chevron-left", text = "Scan", variant = "ghost", glyphSize = 14, contentAlign = "end", tooltip = "Scan options", onClick = function() scanFoldoutOpen = not scanFoldoutOpen; render() end }),
+      ui.button({ key = "scan-toggle", glyph = scanFoldoutOpen and "chevron-right" or "chevron-left", text = "Extra", variant = "ghost", glyphSize = 14, contentAlign = "end", tooltip = "Extra options", onClick = function() scanFoldoutOpen = not scanFoldoutOpen; render() end }),
       ui.button({ key = "footer-edit", glyph = "pencil", variant = "ghost", tooltip = editorDraft.open and "Done editing" or "Edit tiles", onClick = function() editorDraft.open = not editorDraft.open; render() end }),
       ui.button({ key = "settings", glyph = "settings", variant = "ghost", tooltip = "Settings", onClick = function() panel.close(); pcall(function() noctalia.runAsync({"noctalia","msg","settings-open"}) end) end }),
       ui.button({ key = "power", glyph = "power", variant = "ghost", tooltip = "Power", onClick = function() pcall(function() noctalia.togglePanel("session") end); panel.close() end }),
