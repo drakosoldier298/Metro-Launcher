@@ -38,6 +38,22 @@
     "single_click_launch": {
       "label": "Single-click tiles launch",
       "description": "Launch tiles on a single click instead of selecting, then double-clicking to launch. Dragging tiles is unaffected (a drag is not a click)."
+    },
+    "bg_color": {
+      "label": "Background colour",
+      "description": "Theme colour for tile and card backgrounds."
+    },
+    "text_color": {
+      "label": "Text colour",
+      "description": "Theme colour for text."
+    },
+    "separator_color": {
+      "label": "Separator colour",
+      "description": "Theme colour for divider lines."
+    },
+    "highlight_color": {
+      "label": "Highlight colour",
+      "description": "Theme colour for the selected tile and row highlight."
     }
   }
 }

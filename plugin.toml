@@ -24,6 +24,34 @@ description_key = "settings.single_click_launch.description"
 default = false
 
 [[setting]]
+key = "bg_color"
+type = "color"
+label_key = "settings.bg_color.label"
+description_key = "settings.bg_color.description"
+default = "surface_container"
+
+[[setting]]
+key = "text_color"
+type = "color"
+label_key = "settings.text_color.label"
+description_key = "settings.text_color.description"
+default = "on_surface"
+
+[[setting]]
+key = "separator_color"
+type = "color"
+label_key = "settings.separator_color.label"
+description_key = "settings.separator_color.description"
+default = "primary"
+
+[[setting]]
+key = "highlight_color"
+type = "color"
+label_key = "settings.highlight_color.label"
+description_key = "settings.highlight_color.description"
+default = "primary"
+
+[[setting]]
 key = "tile_columns"
 type = "int"
 label_key = "settings.tile_columns.label"

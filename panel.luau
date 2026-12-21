@@ -37,6 +37,12 @@ metroUserCache = nil
 -- Single-click tile launch (setting; read fresh each render like
 -- listActionSize). Global for the chunk local limit.
 singleClickLaunch = false
+-- Colour role choices (plugin settings; allowlisted in render).
+-- Defaults reproduce the original look exactly.
+bgRole = "surface_container"
+textRole = "on_surface"
+sepRole = "primary"
+hlRole = "primary"
 -- While a native context menu is open, hover tooltips on the button that
 -- opened it would paint over the menu (same pointer position), so the
 -- menu openers suppress them with a re-render first, then restore the
@@ -59,6 +65,18 @@ local panelOpacityFactor = 1.0
 
 local function fillToken(base, alpha)
   return base .. "/" .. string.format("%.2f", alpha * panelOpacityFactor)
+end
+
+-- Colour-role helpers (settings-driven; defaults in the globals above).
+function textToken(alpha)
+  return textRole .. "/" .. string.format("%.2f", alpha)
+end
+function roleFromSetting(key, allowed, fallback)
+  local ok, v = pcall(function() return noctalia.getConfig(key) end)
+  if ok and type(v) == "string" then
+    for _, r in ipairs(allowed) do if v == r then return v end end
+  end
+  return fallback
 end
 
 local pending = {}
@@ -110,9 +128,9 @@ local function trim(s)
 end
 local function lower(s) return string.lower(s or "") end
 
--- Tile sizes: "small" (1x1, formerly called medium), "wide" (2x1),
--- "large" (2x2). Legacy stored sizes "medium" and old "small" both
--- normalize to the new "small".
+-- Tile sizes (rows x columns): "small" (1x1, formerly called medium),
+-- "wide" (1x2), "large" (2x2). Legacy stored sizes "medium" and old
+-- "small" both normalize to the new "small".
 local function tileSizeOf(size)
   if size == "wide" then return "wide" end
   if size == "large" then return "large" end
@@ -1895,7 +1913,7 @@ end
 -- action kind, or a custom command/URL button). Keeps render() itself
 -- under the local limit.
 function ccPanelButtons(into)
-  table.insert(into, ui.label({ text = "Actions", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7", textAlign = "end" }))
+  table.insert(into, ui.label({ text = "Actions", fontSize = 12, fontWeight = "bold", color = textToken(0.7), textAlign = "end" }))
   for i, b in ipairs(panelButtons) do
     if type(b) == "table" and b.kind == "cmd" then
       local bb = b
@@ -3776,7 +3794,7 @@ end
 local function makeAppRow(app, index, groupName)
   local selected = (index == selectedIndex)
   local props = { key = "app-" .. tostring(app.id), gap = 8, align = "center", paddingH = 10, paddingV = 8, radius = 8 }
-  if selected then props.fill = fillToken("primary", 0.18) end
+  if selected then props.fill = fillToken(hlRole, 0.18) end
   local iconPath = nil
   if type(app.icon) == "string" and app.icon ~= "" then
     local okFile, exists = pcall(function() return noctalia.fileExists(app.icon) end)
@@ -3787,7 +3805,7 @@ local function makeAppRow(app, index, groupName)
   if iconPath then
     iconNode = ui.image({ path = iconPath, width = 22, height = 22, radius = 4, fit = "contain" })
   else
-    iconNode = ui.glyph({ name = "app-window", size = 18, color = "on_surface/0.8" })
+    iconNode = ui.glyph({ name = "app-window", size = 18, color = textToken(0.8) })
   end
   local hidden = isHiddenApp(app.id)
   local nameText = app.name .. (hidden and " (hidden)" or "")
@@ -3797,8 +3815,8 @@ local function makeAppRow(app, index, groupName)
     ui.dragSource({ dragType = "app", payload = app.id, gap = 8, align = "center", flexGrow = 1, onClick = function() launchApp(app) end }, {
       iconNode,
       ui.column({ gap = 2, flexGrow = 1 }, {
-        ui.label({ text = nameText, fontSize = 13, fontWeight = selected and "bold" or "normal", maxLines = 1, color = hidden and "on_surface/0.45" or nil }),
-        ui.label({ text = (groupName ~= nil and groupName ~= "" and groupName or (app.generic ~= "" and app.generic or app.id)), fontSize = 10, color = "on_surface/0.6", maxLines = 1 }),
+        ui.label({ text = nameText, fontSize = 13, fontWeight = selected and "bold" or "normal", maxLines = 1, color = hidden and textToken(0.45) or nil }),
+        ui.label({ text = (groupName ~= nil and groupName ~= "" and groupName or (app.generic ~= "" and app.generic or app.id)), fontSize = 10, color = textToken(0.6), maxLines = 1 }),
       }),
     }),
     ui.row({ gap = 2, align = "center" }, {
@@ -4090,13 +4108,13 @@ local function makeCell(index)
   local isSel = (index == selectedCell)
   if type(v) == "table" and v.kind == "separator" then
     local sepProps = { key = "sep-" .. tostring(index), gap = 8, align = "center", paddingH = 6, paddingV = 4, radius = 6 }
-    if isSel then sepProps.fill = fillToken("primary", 0.12) end
+    if isSel then sepProps.fill = fillToken(hlRole, 0.12) end
     local sepRow = ui.row(sepProps, {
       ui.button({ key = "sep-toggle-" .. tostring(index), glyph = (v.collapsed == true) and "chevron-right" or "chevron-down", variant = "ghost", glyphSize = 14, width = 22, height = 22, tooltip = (v.collapsed == true) and "Expand section" or "Collapse section", onClick = function() toggleSeparatorCollapse(index) end }),
       ui.dragSource({ dragType = "tile", payload = "tile:" .. tostring(index), flexGrow = 1, tooltip = "Edit group", onClick = function() selectedCell = index; kbPane = "grid"; selectedListGroupId = ""; editingCell = 0; render() end }, {
         ui.row({ gap = 8, align = "center", flexGrow = 1 }, {
-          ui.label({ text = (v.label ~= "" and v.label or "Group"), fontSize = 12, fontWeight = "bold", color = "on_surface/0.8" }),
-          ui.separator({ thickness = 1, color = "outline_variant/0.5", flexGrow = 1 }),
+          ui.label({ text = (v.label ~= "" and v.label or "Group"), fontSize = 12, fontWeight = "bold", color = textToken(0.8) }),
+          ui.separator({ thickness = 1, color = fillToken(sepRole, 0.5), flexGrow = 1 }),
         }),
       }),
       makeDotsButton(index, v),
@@ -4113,8 +4131,8 @@ local function makeCell(index)
     local props = {
       key = "folder-" .. tostring(index),
       width = w, height = h, radius = 10,
-      fill = isSel and fillToken("primary", 0.18) or fillToken("surface_container", 0.55),
-      border = isSel and "primary/0.8" or "outline_variant/0.35",
+      fill = isSel and fillToken(hlRole, 0.18) or fillToken(bgRole, 0.55),
+      border = isSel and hlRole .. "/0.8" or "outline_variant/0.35",
       borderWidth = 1,
     }
     -- Custom icon wins; otherwise preview the first contained apps.
@@ -4190,8 +4208,8 @@ local function makeCell(index)
     local props = {
       key = "tile-" .. tostring(index) .. "-" .. tostring(v.id),
       width = w, height = h, radius = 10,
-      fill = isSel and fillToken("primary", 0.18) or fillToken("surface_container", 0.55),
-      border = isSel and "primary/0.8" or "outline_variant/0.35",
+      fill = isSel and fillToken(hlRole, 0.18) or fillToken(bgRole, 0.55),
+      border = isSel and hlRole .. "/0.8" or "outline_variant/0.35",
       borderWidth = 1,
     }
     local tileContent = ui.column({ gap = compactTiles and 6 or 8, align = "center", justify = "center", flexGrow = 1, height = h, padding = compactTiles and 8 or 10 }, {
@@ -4239,8 +4257,8 @@ local function makeCell(index)
     local props = {
       key = "tile-" .. tostring(index) .. "-" .. v.kind,
       width = w, height = h, radius = 10,
-      fill = isSel and fillToken("primary", 0.18) or fillToken("surface_container", 0.55),
-      border = isSel and "primary/0.8" or "outline_variant/0.35",
+      fill = isSel and fillToken(hlRole, 0.18) or fillToken(bgRole, 0.55),
+      border = isSel and hlRole .. "/0.8" or "outline_variant/0.35",
       borderWidth = 1,
     }
     local tileContent = ui.column({ gap = compactTiles and 6 or 8, align = "center", justify = "center", flexGrow = 1, height = h, padding = compactTiles and 8 or 10 }, {
@@ -4262,7 +4280,7 @@ local function makeCell(index)
   local slotW, slotH = tileDimsFor("small")
   local box = ui.box({
     width = slotW, height = slotH, radius = 10,
-    fill = showSlot and fillToken("surface_container", 0.12) or fillToken("surface_container", 0.01),
+    fill = showSlot and fillToken(bgRole, 0.12) or fillToken(bgRole, 0.01),
     border = showSlot and "outline_variant/0.15" or "outline_variant/0.01",
     borderWidth = 1,
   })
@@ -4293,8 +4311,8 @@ local function makeFolderItemNode(item, pos)
   local tileContent = ui.column({
     gap = compactTiles and 4 or 8, align = "center", justify = "center", height = h, padding = compactTiles and 5 or 10,
     width = w, radius = 10,
-    fill = isSel and fillToken("primary", 0.18) or fillToken("surface_container", 0.55),
-    border = isSel and "primary/0.8" or "outline_variant/0.35",
+    fill = isSel and fillToken(hlRole, 0.18) or fillToken(bgRole, 0.55),
+    border = isSel and hlRole .. "/0.8" or "outline_variant/0.35",
     borderWidth = 1,
   }, {
     iconNode,
@@ -4355,8 +4373,8 @@ local function makeListGroupHeader(group, visibleCount)
     editingCell = 0
     render()
   end or nil) }, {
-    ui.label({ text = group and group.name or "Ungrouped", fontSize = 12, fontWeight = "bold", color = "on_surface/0.85", flexGrow = 1, maxLines = 1 }),
-    ui.label({ text = tostring(visibleCount), fontSize = 10, color = "on_surface/0.6" }),
+    ui.label({ text = group and group.name or "Ungrouped", fontSize = 12, fontWeight = "bold", color = textToken(0.85), flexGrow = 1, maxLines = 1 }),
+    ui.label({ text = tostring(visibleCount), fontSize = 10, color = textToken(0.6) }),
   })
   if group then
     table.insert(children, ui.dragSource({ dragType = "listgroup", payload = "listgroup:" .. gid, flexGrow = 1, tooltip = group.name .. " (drag to grid = folder tile)", onClick = function()
@@ -4379,7 +4397,7 @@ local function makeListGroupHeader(group, visibleCount)
       end)
     end }))
   end
-  local row = ui.row({ key = "lgroup-head-" .. gid, gap = 4, align = "center", paddingH = 6, paddingV = 4, radius = 6, fill = (group ~= nil and selectedListGroupId == gid) and fillToken("primary", 0.18) or nil }, children)
+  local row = ui.row({ key = "lgroup-head-" .. gid, gap = 4, align = "center", paddingH = 6, paddingV = 4, radius = 6, fill = (group ~= nil and selectedListGroupId == gid) and fillToken(hlRole, 0.18) or nil }, children)
   local drop = ui.dropZone({ accepts = {"app", "listgroup"}, value = gid, onDrop = "onListGroupDrop", direction = "row", flexGrow = 1 }, { row })
   if not renaming then
     if openListGroupMenuId == gid then
@@ -4436,7 +4454,7 @@ local function makeLetterRail(firstByLetter)
       letterRevealKey = "app-" .. tostring(targetId)
       render()
     end }, {
-      ui.label({ text = ch, fontSize = 11, color = "on_surface/0.75" }),
+      ui.label({ text = ch, fontSize = 11, color = textToken(0.75) }),
     }))
   end
   return ui.column({ key = "letter-rail", gap = 1, align = "center" }, buttons)
@@ -4450,6 +4468,10 @@ function render()
   local okAs, as = pcall(function() return noctalia.getConfig("list_action_size") end)
   if okAs and tonumber(as) then listActionSize = tonumber(as) else listActionSize = 24 end
   singleClickLaunch = settingBool("single_click_launch", false)
+  bgRole = roleFromSetting("bg_color", { "surface_container", "surface_container_low", "surface_container_high", "surface_container_highest", "surface", "primary_container", "secondary_container", "tertiary_container" }, "surface_container")
+  textRole = roleFromSetting("text_color", { "on_surface", "on_surface_variant", "primary", "secondary", "tertiary", "on_primary_container", "on_secondary_container", "on_tertiary_container" }, "on_surface")
+  sepRole = roleFromSetting("separator_color", { "primary", "outline_variant", "secondary", "tertiary", "error", "surface_container_high" }, "primary")
+  hlRole = roleFromSetting("highlight_color", { "primary", "secondary", "tertiary", "error", "surface_container_high" }, "primary")
   panelOpacityFactor = 1.0
   local okOp, op = pcall(function() return noctalia.getConfig("panel_opacity") end)
   if okOp and tonumber(op) then
@@ -4507,7 +4529,7 @@ function render()
 
   local listChildren = {}
   if loading or scanRequested or gameScanRequested then
-    table.insert(listChildren, ui.label({ text = "Scanning apps in background... " .. tostring(#apps) .. " found so far", color = "on_surface/0.7", fontSize = 12 }))
+    table.insert(listChildren, ui.label({ text = "Scanning apps in background... " .. tostring(#apps) .. " found so far", color = textToken(0.7), fontSize = 12 }))
   end
   -- All visible rows build every render: measured well inside the script
   -- CPU budget (row building is cheap; icon work stays sliced), so no
@@ -4519,8 +4541,8 @@ function render()
         pcall(function() saveListGroups() end)
         render()
       end }),
-      ui.label({ text = "Recently added", fontSize = 12, fontWeight = "bold", color = "on_surface/0.85", flexGrow = 1, maxLines = 1 }),
-      ui.label({ text = tostring(#recentApps), fontSize = 10, color = "on_surface/0.6" }),
+      ui.label({ text = "Recently added", fontSize = 12, fontWeight = "bold", color = textToken(0.85), flexGrow = 1, maxLines = 1 }),
+      ui.label({ text = tostring(#recentApps), fontSize = 10, color = textToken(0.6) }),
     }))
     if not sectionCollapsed.recent then
       for _, a in ipairs(recentApps) do
@@ -4558,9 +4580,9 @@ function render()
     appendGroupRows(nil)
   elseif #results == 0 and not loading and not scanRequested then
     if SearchScope.scope == "cmd" then
-      table.insert(listChildren, ui.label({ text = "Type a command after > to run it", color = "on_surface/0.6", fontSize = 13 }))
+      table.insert(listChildren, ui.label({ text = "Type a command after > to run it", color = textToken(0.6), fontSize = 13 }))
     elseif SearchScope.scope == "help" then
-      table.insert(listChildren, ui.label({ text = "Metro search scopes:", fontSize = 12, fontWeight = "bold", color = "on_surface/0.85" }))
+      table.insert(listChildren, ui.label({ text = "Metro search scopes:", fontSize = 12, fontWeight = "bold", color = textToken(0.85) }))
       for _, line in ipairs({
         ">command — run a command or open a URL",
         "wall: — set a wallpaper",
@@ -4572,10 +4594,10 @@ function render()
         "group:<name> — apps in a list group",
         "tile: — apps already on tiles",
       }) do
-        table.insert(listChildren, ui.label({ text = line, fontSize = 12, color = "on_surface/0.7" }))
+        table.insert(listChildren, ui.label({ text = line, fontSize = 12, color = textToken(0.7) }))
       end
     else
-      table.insert(listChildren, ui.label({ text = "No apps found", color = "on_surface/0.6", fontSize = 13 }))
+      table.insert(listChildren, ui.label({ text = "No apps found", color = textToken(0.6), fontSize = 13 }))
     end
   elseif #results == 1 and results[1].kind == "cmdrun" then
     local cmd = results[1]
@@ -4586,7 +4608,7 @@ function render()
     local rowCells = {}
     for i, app in ipairs(results) do
       local isSel = (i == selectedIndex)
-      local cell = ui.column({ gap = 2, align = "center", width = cellW, padding = 3, radius = 8, fill = isSel and fillToken("primary", 0.18) or fillToken("surface_container", 0.35), border = isSel and "primary/0.8" or "outline_variant/0.25", borderWidth = 1 }, {
+      local cell = ui.column({ gap = 2, align = "center", width = cellW, padding = 3, radius = 8, fill = isSel and fillToken(hlRole, 0.18) or fillToken(bgRole, 0.35), border = isSel and hlRole .. "/0.8" or "outline_variant/0.25", borderWidth = 1 }, {
         ui.image({ path = tostring(app.path or ""), width = cellW - 10, height = 68, radius = 6, fit = "cover" }),
         ui.label({ text = tostring(app.name or ""), fontSize = 9, maxLines = 1, textAlign = "center", maxWidth = cellW - 8 }),
       })
@@ -4613,7 +4635,7 @@ function render()
 
   local leftChildren = {
     ui.row({ gap = 8, align = "center" }, {
-      ui.glyph({ name = "search", size = 16, color = "on_surface/0.7" }),
+      ui.glyph({ name = "search", size = 16, color = textToken(0.7) }),
       ui.input({ key = "search-" .. tostring(openCount), value = "", placeholder = "Search programs and files...", flexGrow = 1, focus = true,
         onChange = function(v) query = tostring(v or ""); selectedIndex = 1; letterRevealKey = ""; render() end,
         onSubmit = function()
@@ -4626,13 +4648,13 @@ function render()
         end,
       }),
     }),
-    ui.separator({ thickness = 1, color = "outline_variant/0.5" }),
-    ui.label({ text = (trim(query) == "" and "All apps" or ("Search results" .. (SearchScope.scope and (" · " .. SearchScope.scope .. (SearchScope.arg ~= "" and ":" .. SearchScope.arg or "")) or ""))) .. " (drag or + to place)", fontSize = 11, color = "on_surface/0.6" }),
+    ui.separator({ thickness = 1, color = fillToken(sepRole, 0.5) }),
+    ui.label({ text = (trim(query) == "" and "All apps" or ("Search results" .. (SearchScope.scope and (" · " .. SearchScope.scope .. (SearchScope.arg ~= "" and ":" .. SearchScope.arg or "")) or ""))) .. " (drag or + to place)", fontSize = 11, color = textToken(0.6) }),
   }
 
   if browsing then
     leftChildren[3] = ui.row({ gap = 6, align = "center" }, {
-      ui.label({ text = "All apps (drag or + to place)", fontSize = 11, color = "on_surface/0.6", flexGrow = 1 }),
+      ui.label({ text = "All apps (drag or + to place)", fontSize = 11, color = textToken(0.6), flexGrow = 1 }),
       ui.button({ text = "+ Group", variant = "ghost", onClick = function()
         local g = createListGroup()
         renamingListGroupId = g.id
@@ -4645,11 +4667,11 @@ function render()
     if SearchScope.scope == "wall" then headText = "Wallpapers (" .. tostring(#results) .. ")"
     elseif SearchScope.scope == "action" then headText = "Desktop actions (" .. tostring(#results) .. ")" end
     leftChildren[3] = ui.row({ gap = 6, align = "center" }, {
-      ui.label({ text = headText, fontSize = 11, color = "on_surface/0.6", flexGrow = 1 }),
+      ui.label({ text = headText, fontSize = 11, color = textToken(0.6), flexGrow = 1 }),
     })
   elseif #results > 0 and not (results[1] and results[1].kind == "cmdrun") then
     leftChildren[3] = ui.row({ gap = 6, align = "center" }, {
-      ui.label({ text = "Search results" .. (SearchScope.scope and (" · " .. SearchScope.scope .. (SearchScope.arg ~= "" and ":" .. SearchScope.arg or "")) or "") .. " (" .. tostring(#results) .. ")", fontSize = 11, color = "on_surface/0.6", flexGrow = 1 }),
+      ui.label({ text = "Search results" .. (SearchScope.scope and (" · " .. SearchScope.scope .. (SearchScope.arg ~= "" and ":" .. SearchScope.arg or "")) or "") .. " (" .. tostring(#results) .. ")", fontSize = 11, color = textToken(0.6), flexGrow = 1 }),
       ui.button({ text = "+ Tiles", variant = "ghost", tooltip = "Tile all results (skips placed)", onClick = function() addResultsToTiles() end }),
     })
   end
@@ -4658,18 +4680,18 @@ function render()
     local a = appById(listSelectedAppId)
     local p = appPath({ id = listSelectedAppId }) or listSelectedAppId
     local groupOptions, groupSelIndex = listGroupOptionsFor(listSelectedAppId)
-    table.insert(leftChildren, ui.column({ gap = 6, padding = 8, radius = 8, fill = fillToken("surface_container", 0.35), border = "outline_variant/0.3", borderWidth = 1 }, {
+    table.insert(leftChildren, ui.column({ gap = 6, padding = 8, radius = 8, fill = fillToken(bgRole, 0.35), border = "outline_variant/0.3", borderWidth = 1 }, {
       ui.row({ gap = 6, align = "center" }, {
         ui.label({ text = (a and a.name or listSelectedAppId), fontSize = 12, fontWeight = "bold", flexGrow = 1, maxLines = 1 }),
         ui.button({ text = "Add to tiles", variant = "ghost", onClick = function() addListAppToTiles() end }),
         ui.button({ text = "X", variant = "ghost", onClick = function() listSelectedAppId = ""; render() end }),
       }),
-      ui.label({ text = p, fontSize = 10, color = "on_surface/0.6", maxLines = 2 }),
+      ui.label({ text = p, fontSize = 10, color = textToken(0.6), maxLines = 2 }),
       ui.input({ key = "lname-" .. tostring(openCount), value = listEditName, placeholder = "Tile name override", onChange = "onListNameChange" }),
       ui.input({ key = "licon-" .. tostring(openCount), value = listEditIcon, placeholder = "Icon path (optional)", onChange = "onListIconChange" }),
       ui.input({ key = "largs-" .. tostring(openCount), value = listEditArgs, placeholder = "Launch args", onChange = "onListArgsChange" }),
       ui.row({ gap = 6, align = "center" }, {
-        ui.label({ text = "Add to group", fontSize = 11, color = "on_surface/0.7" }),
+        ui.label({ text = "Add to group", fontSize = 11, color = textToken(0.7) }),
         ui.select({ key = "lgroup-select-" .. tostring(listSelectedAppId), options = groupOptions, selectedIndex = groupSelIndex, flexGrow = 1, controlSize = "sm", onChange = function(value)
           local idx = tonumber(value) or 0
           local g, created = applyListGroupSelect(listSelectedAppId, idx)
@@ -4719,7 +4741,7 @@ function render()
         -- zone) so its first tile stays aligned with other rows at x=0.
         local spaced = {}
         for i, child in ipairs(rowChildren) do
-          if i > 2 then table.insert(spaced, ui.box({ width = tileGapPx, height = 1, fill = "surface_container/0.0", borderWidth = 0 })) end
+          if i > 2 then table.insert(spaced, ui.box({ width = tileGapPx, height = 1, fill = bgRole .. "/0.0", borderWidth = 0 })) end
           table.insert(spaced, child)
         end
         table.insert(gridChildren, ui.row({ gap = 0, align = "start" }, spaced))
@@ -4896,7 +4918,7 @@ function render()
     end
   end
   local tileToolbarRow = {
-    ui.label({ text = "Tiles", fontSize = 12, color = "on_surface/0.7", flexGrow = 1 }),
+    ui.label({ text = "Tiles", fontSize = 12, color = textToken(0.7), flexGrow = 1 }),
   }
   if sepTotal > 0 then
     table.insert(tileToolbarRow, ui.button({ key = "toggle-all-sections", text = (sepCollapsed == sepTotal) and "Expand all" or "Collapse all", variant = "ghost", tooltip = (sepCollapsed == sepTotal) and "Expand all sections" or "Collapse all sections", onClick = function() toggleAllSections() end }))
@@ -4905,7 +4927,7 @@ function render()
   local rightChildren = {
     ui.row({ gap = 8, align = "center", justify = "space_between" }, {
       ui.label({ text = "Start", fontSize = 28, fontWeight = "light" }),
-      ui.label({ text = "Tiles", fontSize = 12, color = "on_surface/0.7" }),
+      ui.label({ text = "Tiles", fontSize = 12, color = textToken(0.7) }),
     }),
     ui.row({ gap = 6, align = "center" }, tileToolbarRow),
   }
@@ -4943,7 +4965,8 @@ function render()
     -- body is right-aligned.
     local editorChildren = {}
     if editorDraft.open then
-      table.insert(editorChildren, ui.label({ text = "Add tiles", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7", textAlign = "end" }))
+      table.insert(editorChildren, ui.separator({ thickness = 1, color = fillToken(sepRole, 0.4) }))
+      table.insert(editorChildren, ui.label({ text = "Add tiles", fontSize = 15, fontWeight = "bold", color = textToken(0.9), textAlign = "end" }))
       table.insert(editorChildren, ui.row({ gap = 6, align = "center", justify = "end" }, {
         ui.button({ text = "+ Folder", variant = "ghost", contentAlign = "end", onClick = function() addFolder() end }),
         ui.button({ text = "+ Sep row", variant = "ghost", contentAlign = "end", onClick = function() addSeparatorRow() end }),
@@ -4967,11 +4990,11 @@ function render()
           editorDraft.cmdText = ""
         end }),
       }))
-      table.insert(editorChildren, ui.label({ text = "Drag apps from the list to add them as tiles.", fontSize = 10, color = "on_surface/0.5", textAlign = "end" }))
+      table.insert(editorChildren, ui.label({ text = "Drag apps from the list to add them as tiles.", fontSize = 10, color = textToken(0.5), textAlign = "end" }))
       -- User-panel buttons: any action kind, or a custom command/URL
       -- button, for the third column's Actions section.
-      table.insert(editorChildren, ui.separator({ thickness = 1, color = "outline_variant/0.4" }))
-      table.insert(editorChildren, ui.label({ text = "Panel buttons", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7", textAlign = "end" }))
+      table.insert(editorChildren, ui.separator({ thickness = 1, color = fillToken(sepRole, 0.4) }))
+      table.insert(editorChildren, ui.label({ text = "Panel buttons", fontSize = 15, fontWeight = "bold", color = textToken(0.9), textAlign = "end" }))
       for i, b in ipairs(panelButtons) do
         local blabel = ""
         if type(b) == "table" and b.kind == "cmd" then
@@ -5003,25 +5026,32 @@ function render()
       table.insert(editorChildren, ui.button({ text = "+ Add command", variant = "ghost", contentAlign = "end", onClick = function()
         addPanelCmd(editorDraft.panelCmdLabel, editorDraft.panelCmdText)
       end }))
+    local savedEditorChildren = editorChildren
+    editorChildren = {}
+    if not (selectedCell >= 1 and selectedCell <= totalCells() and type(cells[selectedCell]) == "table" and not isSkipCell(cells[selectedCell])) then
+      table.insert(editorChildren, ui.label({ text = "No tile selected — click a tile or its … button to edit it.", fontSize = 11, color = textToken(0.6), textAlign = "end" }))
+    end
     if selectedCell >= 1 and selectedCell <= totalCells() then
       local sv = cells[selectedCell]
       if type(sv) == "table" and not isSkipCell(sv) then
         local kindTitle = ({ app = "App tile", folder = "Folder", separator = "Separator", action = "Action tile", cmd = "Command tile" })[sv.kind] or "Tile"
-        table.insert(editorChildren, ui.separator({ thickness = 1, color = "outline_variant/0.4" }))
-        table.insert(editorChildren, ui.label({ text = kindTitle, fontSize = 12, fontWeight = "bold", color = "on_surface/0.7", textAlign = "end" }))
+        local selName = displayNameForCell(sv)
+        local headText = (selName ~= "" and selName ~= kindTitle) and (kindTitle .. " — " .. selName) or kindTitle
+        table.insert(editorChildren, ui.label({ text = headText, fontSize = 16, fontWeight = "bold", color = textToken(0.85), textAlign = "end", maxLines = 2 }))
+        table.insert(editorChildren, ui.label({ text = "Text changes save on Enter or Apply.", fontSize = 10, color = textToken(0.5), textAlign = "end" }))
         table.insert(editorChildren, ui.row({ gap = 6, align = "center", justify = "end" }, {
-          ui.input({ key = "rename-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.label or "", placeholder = "Name", flexGrow = 1, onChange = "onTileRenameChange" }),
+          ui.input({ key = "rename-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.label or "", placeholder = "Name", flexGrow = 1, onChange = "onTileRenameChange", onSubmit = function() renameSelectedCell() end }),
           ui.button({ text = "Rename", variant = "ghost", contentAlign = "end", onClick = function() renameSelectedCell() end }),
         }))
         if isSizedTile(sv) then
           table.insert(editorChildren, ui.row({ gap = 6, align = "center", justify = "end" }, {
-            ui.button({ text = "S", variant = "ghost", contentAlign = "end", tooltip = "Small 1x1", onClick = function() setSelectedCellSize("small") end }),
-            ui.button({ text = "W", variant = "ghost", contentAlign = "end", tooltip = "Wide 2x1", onClick = function() setSelectedCellSize("wide") end }),
-            ui.button({ text = "L", variant = "ghost", contentAlign = "end", tooltip = "Large 2x2", onClick = function() setSelectedCellSize("large") end }),
+            ui.button({ text = "S 1x1", variant = "ghost", contentAlign = "end", tooltip = "Small 1x1", onClick = function() setSelectedCellSize("small") end }),
+            ui.button({ text = "W 1x2", variant = "ghost", contentAlign = "end", tooltip = "Wide 1x2", onClick = function() setSelectedCellSize("wide") end }),
+            ui.button({ text = "L 2x2", variant = "ghost", contentAlign = "end", tooltip = "Large 2x2", onClick = function() setSelectedCellSize("large") end }),
           }))
         end
         if sv.kind == "folder" then
-          table.insert(editorChildren, ui.input({ key = "foldericon-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.icon or "", placeholder = "Icon path (blank = preview)", onChange = "onTileIconChange" }))
+          table.insert(editorChildren, ui.input({ key = "foldericon-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.icon or "", placeholder = "Icon path (blank = preview)", onChange = "onTileIconChange", onSubmit = function() sv.icon = trim(editIconText); pcall(function() saveGrid() end); render() end }))
           table.insert(editorChildren, ui.button({ text = "Apply icon", variant = "ghost", contentAlign = "end", onClick = function()
             sv.icon = trim(editIconText)
             pcall(function() saveGrid() end)
@@ -5038,9 +5068,9 @@ function render()
         end
         if sv.kind == "app" then
           local p = appPath({ id = sv.id }) or tostring(sv.id)
-          table.insert(editorChildren, ui.label({ text = p, fontSize = 10, color = "on_surface/0.6", maxLines = 2, textAlign = "end" }))
-          table.insert(editorChildren, ui.input({ key = "icon-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.icon or "", placeholder = "Icon path (optional)", onChange = "onTileIconChange" }))
-          table.insert(editorChildren, ui.input({ key = "args-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.args or "", placeholder = "Launch args", onChange = "onTileArgsChange" }))
+          table.insert(editorChildren, ui.label({ text = p, fontSize = 10, color = textToken(0.6), maxLines = 2, textAlign = "end" }))
+          table.insert(editorChildren, ui.input({ key = "icon-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.icon or "", placeholder = "Icon path (optional)", onChange = "onTileIconChange", onSubmit = function() applySelectedIconArgs() end }))
+          table.insert(editorChildren, ui.input({ key = "args-" .. tostring(selectedCell) .. "-".. tostring(openCount), value = sv.args or "", placeholder = "Launch args", onChange = "onTileArgsChange", onSubmit = function() applySelectedIconArgs() end }))
           table.insert(editorChildren, ui.row({ gap = 6, align = "center", justify = "end" }, {
             ui.button({ text = "Apply", variant = "ghost", contentAlign = "end", onClick = function() applySelectedIconArgs() end }),
             ui.button({ text = "Open location", variant = "ghost", contentAlign = "end", onClick = function() openSelectedLocation() end }),
@@ -5052,7 +5082,7 @@ function render()
             if def.id == sv.action then curIdx = i - 1; break end
           end
           table.insert(editorChildren, ui.row({ gap = 6, align = "center" }, {
-            ui.label({ text = "Action", fontSize = 11, color = "on_surface/0.7", textAlign = "end" }),
+            ui.label({ text = "Action", fontSize = 11, color = textToken(0.7), textAlign = "end" }),
             ui.select({ key = "tile-action-" .. tostring(selectedCell), options = actionLabels, selectedIndex = curIdx, flexGrow = 1, controlSize = "sm", onChange = function(value)
               local def = ActionTiles.defs[(tonumber(value) or 0) + 1]
               if def then
@@ -5064,7 +5094,16 @@ function render()
           }))
         end
         if sv.kind == "cmd" then
-          table.insert(editorChildren, ui.input({ key = "cmd-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = editCmdText, placeholder = "Command or URL", onChange = function(v) editCmdText = tostring(v or "") end }))
+          table.insert(editorChildren, ui.input({ key = "cmd-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = editCmdText, placeholder = "Command or URL", onChange = function(v) editCmdText = tostring(v or "") end, onSubmit = function()
+            local c = trim(editCmdText)
+            if c == "" then
+              pcall(function() noctalia.notify("Metro", "Enter a command or URL") end)
+              return
+            end
+            sv.cmd = c
+            pcall(function() saveGrid() end)
+            render()
+          end }))
           table.insert(editorChildren, ui.button({ text = "Apply command", variant = "ghost", contentAlign = "end", onClick = function()
             local c = trim(editCmdText)
             if c == "" then
@@ -5077,7 +5116,7 @@ function render()
           end }))
         end
         if sv.kind == "action" or sv.kind == "cmd" then
-          table.insert(editorChildren, ui.input({ key = "tileicon-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.icon or "", placeholder = "Icon path (optional)", onChange = "onTileIconChange" }))
+          table.insert(editorChildren, ui.input({ key = "tileicon-" .. tostring(selectedCell) .. "-" .. tostring(openCount), value = sv.icon or "", placeholder = "Icon path (optional)", onChange = "onTileIconChange", onSubmit = function() sv.icon = trim(editIconText); pcall(function() saveGrid() end); render() end }))
           table.insert(editorChildren, ui.button({ text = "Apply icon", variant = "ghost", contentAlign = "end", onClick = function()
             sv.icon = trim(editIconText)
             pcall(function() saveGrid() end)
@@ -5087,6 +5126,9 @@ function render()
         table.insert(editorChildren, ui.button({ text = "Remove tile", variant = "ghost", contentAlign = "end", onClick = function() removeSelectedCell() end }))
       end
     end
+    local selectedChildren = editorChildren
+    editorChildren = savedEditorChildren
+    for i = #selectedChildren, 1, -1 do table.insert(editorChildren, 1, selectedChildren[i]) end
     else
       -- User panel: identity header (avatar, display name, user@host,
       -- uptime) over grouped session actions, Windows Start style.
@@ -5096,18 +5138,18 @@ function render()
           or ui.glyph({ name = "user", size = 40, color = "primary" }),
         ui.column({ gap = 2, flexGrow = 1 }, {
           ui.label({ text = me.name ~= "" and me.name or "User", fontSize = 16, fontWeight = "bold", maxLines = 1, textAlign = "end" }),
-          ui.label({ text = (me.user ~= "" and me.user or "") .. ((me.user ~= "" and me.host ~= "") and ("@" .. me.host) or ""), fontSize = 11, color = "on_surface/0.6", maxLines = 1, textAlign = "end" }),
-          ui.label({ text = me.uptime ~= "" and ("Up " .. me.uptime) or "", fontSize = 11, color = "on_surface/0.6", maxLines = 1, textAlign = "end" }),
+          ui.label({ text = (me.user ~= "" and me.user or "") .. ((me.user ~= "" and me.host ~= "") and ("@" .. me.host) or ""), fontSize = 11, color = textToken(0.6), maxLines = 1, textAlign = "end" }),
+          ui.label({ text = me.uptime ~= "" and ("Up " .. me.uptime) or "", fontSize = 11, color = textToken(0.6), maxLines = 1, textAlign = "end" }),
         }),
       }))
       ccPanelButtons(editorChildren)
       -- Library: places only. Count, hidden toggle, duplicates and scan
       -- live in the column footer.
-      table.insert(editorChildren, ui.label({ text = "Library", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7", textAlign = "end" }))
+      table.insert(editorChildren, ui.label({ text = "Library", fontSize = 12, fontWeight = "bold", color = textToken(0.7), textAlign = "end" }))
       -- Places live inline in the third column now (no dropdown/overlay).
       -- Built-in XDG places are fixed; custom shortcuts can be
       -- added/removed in Edit mode (persisted in places.json).
-      table.insert(editorChildren, ui.label({ key = "places-title", text = "Places", fontSize = 12, fontWeight = "bold", color = "on_surface/0.7", textAlign = "end" }))
+      table.insert(editorChildren, ui.label({ key = "places-title", text = "Places", fontSize = 12, fontWeight = "bold", color = textToken(0.7), textAlign = "end" }))
       do
         local allPlaces = allPlacesList()
         for _, place in ipairs(allPlaces) do
@@ -5172,9 +5214,9 @@ function render()
     -- settings and power buttons — all right-aligned, always visible in
     -- both modes.
     local footerChildren = {
-      ui.separator({ thickness = 1, color = "outline_variant/0.4", spacing = 4 }),
+      ui.separator({ thickness = 1, color = fillToken(sepRole, 0.4), spacing = 4 }),
       ui.row({ gap = 6, align = "center", justify = "end" }, {
-        ui.label({ key = "apps-count", text = tostring(#apps) .. " apps", fontSize = 10, color = "on_surface/0.5", textAlign = "end" }),
+        ui.label({ key = "apps-count", text = tostring(#apps) .. " apps", fontSize = 10, color = textToken(0.5), textAlign = "end" }),
         ui.button({ key = "toggle-hidden", glyph = showHidden and "eye-off" or "eye", variant = "ghost", glyphSize = 16, tooltip = showHidden and "Hide hidden" or "Show hidden", onClick = function() toggleShowHidden() end }),
         ui.button({ key = "remove-duplicates", text = dupeText, variant = "ghost", contentAlign = "end", tooltip = "Hide duplicate entries, preferring Steam games", onClick = function() removeDuplicates() end }),
       }),
@@ -5203,11 +5245,11 @@ function render()
 
   local mainRowChildren = {
     left,
-    ui.separator({ orientation = "vertical", thickness = 1, color = "outline_variant/0.4", spacing = 4 }),
+    ui.separator({ orientation = "vertical", thickness = 1, color = fillToken(sepRole, 0.4), spacing = 4 }),
     right,
   }
   if editor then
-    table.insert(mainRowChildren, ui.separator({ orientation = "vertical", thickness = 1, color = "outline_variant/0.4", spacing = 4 }))
+    table.insert(mainRowChildren, ui.separator({ orientation = "vertical", thickness = 1, color = fillToken(sepRole, 0.4), spacing = 4 }))
     table.insert(mainRowChildren, editor)
   end
   local mainChildren = {
