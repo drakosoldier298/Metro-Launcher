@@ -26,7 +26,6 @@ A hybrid Windows 7 / Windows 8.1 style launcher for Noctalia Shell. It provides 
 
 ![Command mode: prefix a search with `>` to run a command](screenshots/command-mode.jpg)
 
-![Wallpaper scope: thumbnail grid from your configured wallpaper folder](screenshots/wallpaper-grid.jpg)
 
 ## Plugin
 
